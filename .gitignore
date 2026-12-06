@@ -1,0 +1,12 @@
+/bin/
+/dist/
+/deps/
+/plugin-data/
+/local/
+*.env
+*.test
+*.out
+.DS_Store
+plugin-secrets.json
+plugins.json
+token.json

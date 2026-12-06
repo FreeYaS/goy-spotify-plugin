@@ -1,0 +1,29 @@
+[Unit]
+Description=goy Spotify transport gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+LoadCredential=clients.json:/etc/goy-spotify-gateway/clients.json
+ExecStart=/usr/local/lib/goy-spotify-gateway/gateway -listen 127.0.0.1:19180 -keys %d/clients.json
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+UMask=0077
+LimitNOFILE=1024
+MemoryMax=128M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

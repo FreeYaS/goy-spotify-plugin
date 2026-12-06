@@ -1,0 +1,83 @@
+{
+  "id": "spotify",
+  "name": "Spotify",
+  "version": "0.7.2",
+  "api": 1,
+  "description": "Локальный Spotify Soloist, голосовой поиск и избранное",
+  "exec": [
+    "spotify"
+  ],
+  "run": "always",
+  "music_service": {
+    "player": "spotify",
+    "onboarding": true
+  },
+  "settings": [
+    {
+      "key": "client_id",
+      "title": "Spotify Client ID",
+      "type": "string",
+      "required": true,
+      "help": "Публичный Client ID вашего приложения в Spotify Dashboard. Для каждой установки можно использовать своё приложение."
+    },
+    {
+      "key": "client_secret",
+      "title": "Client Secret — необязательно",
+      "type": "secret",
+      "help": "PKCE работает без Client Secret. Заполните, если хотите использовать свой confidential OAuth client. Секрет хранится только на колонке."
+    },
+    {
+      "key": "transport_mode",
+      "title": "Подключение к Spotify",
+      "type": "select",
+      "options": [
+        "Полный Spotify-прокси",
+        "Прямое подключение"
+      ],
+      "default": "Полный Spotify-прокси",
+      "help": "Полный прокси проводит Spotify-трафик через защищённый сервер. Аккаунт, очередь и звук обрабатываются на колонке."
+    },
+    {
+      "key": "gateway_url",
+      "title": "Адрес Spotify-прокси",
+      "type": "string",
+      "help": "Защищённый транспорт Spotify; прежний адрес /v1 обслуживает только Web API."
+    },
+    {
+      "key": "gateway_key",
+      "title": "Ключ доступа к прокси",
+      "type": "secret",
+      "help": "Персональный ключ этой колонки от администратора прокси. Не является Spotify Client Secret."
+    },
+    {
+      "key": "redirect_uri",
+      "title": "Redirect URI",
+      "type": "string",
+      "help": "Этот адрес мастер предложит добавить в настройках вашего Spotify-приложения."
+    },
+    {
+      "key": "soloist_api_key",
+      "title": "Личный API-ключ Soloist",
+      "type": "secret",
+      "help": "Создайте на developer.spotify.com/dashboard/soloist. Хранится на этой колонке; отличается от Client ID и Client Secret."
+    },
+    {
+      "key": "player_engine",
+      "title": "Проигрыватель",
+      "type": "select",
+      "options": [
+        "Spotify Soloist",
+        "librespot (совместимость)"
+      ],
+      "default": "Spotify Soloist",
+      "help": "Официальный локальный Soloist с отдельными библиотеками плагина."
+    },
+    {
+      "key": "autoplay",
+      "title": "Продолжать похожей музыкой",
+      "type": "boolean",
+      "default": true,
+      "help": "После одиночного трека разрешать штатные рекомендации Spotify. Учитывает настройку автоподбора вашего аккаунта Spotify."
+    }
+  ]
+}

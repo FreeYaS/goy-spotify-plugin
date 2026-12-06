@@ -1,0 +1,127 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index c135de1..63a863a 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1812,6 +1812,7 @@ dependencies = [
+  "librespot-playback",
+  "librespot-protocol",
+  "log",
++ "serde_json",
+  "sha1",
+  "sysinfo",
+  "thiserror 2.0.17",
+diff --git a/Cargo.toml b/Cargo.toml
+index c892625..4a95565 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -152,6 +152,7 @@ librespot-playback = { version = "0.8.0", path = "playback", default-features =
+ librespot-protocol = { version = "0.8.0", path = "protocol", default-features = false }
+ 
+ [dependencies]
++serde_json = "1.0.145"
+ librespot-audio.workspace = true
+ librespot-connect.workspace = true
+ librespot-core.workspace = true
+diff --git a/core/src/dealer/manager.rs b/core/src/dealer/manager.rs
+index 98ea026..eaa608d 100644
+--- a/core/src/dealer/manager.rs
++++ b/core/src/dealer/manager.rs
+@@ -148,6 +148,7 @@ impl DealerManager {
+         debug!("Launching dealer");
+ 
+         let session = self.session();
++        let proxy = session.config().proxy.clone();
+         // the url has to be a function that can retrieve a new url,
+         // otherwise when we later try to reconnect with the initial url/token
+         // and the token is expired we will just get 401 error
+@@ -156,7 +157,7 @@ impl DealerManager {
+         let dealer = self
+             .lock(move |inner| inner.builder.take())
+             .ok_or(DealerError::BuilderNotAvailable)?
+-            .launch(get_url, None)
++            .launch(get_url, proxy)
+             .await
+             .map_err(DealerError::LaunchFailure)?;
+ 
+diff --git a/src/main.rs b/src/main.rs
+index fb85803..c36b8f9 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -3,7 +3,7 @@ use futures_util::StreamExt;
+ #[cfg(feature = "alsa-backend")]
+ use librespot::playback::mixer::alsamixer::AlsaMixer;
+ use librespot::{
+-    connect::{ConnectConfig, Spirc},
++    connect::{ConnectConfig, Spirc, LoadRequest, LoadRequestOptions},
+     core::{
+         Session, SessionConfig, authentication::Credentials, cache::Cache, config::DeviceType,
+         version,
+@@ -1900,6 +1900,27 @@ async fn main() {
+ 
+     let mut session = Session::new(setup.session_config.clone(), setup.cache.clone());
+ 
++    // Private parent/child control channel. Stdout remains exclusively PCM.
++    let mut goy_control_enabled = env::var("GOY_SPOTIFY_CONTROL").as_deref() == Ok("1");
++    let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
++    if goy_control_enabled {
++        std::thread::spawn(move || {
++            use std::io::{BufRead, Read};
++            let mut input = std::io::BufReader::new(std::io::stdin());
++            loop {
++                let mut line = String::new();
++                match (&mut input).take(32769).read_line(&mut line) {
++                    Ok(0) | Err(_) => break,
++                    Ok(_) if line.len() > 32768 => break,
++                    Ok(_) => if let Ok(value) = serde_json::from_str(&line) {
++                        if control_tx.send(value).is_err() { break; }
++                    },
++                }
++            }
++        });
++    }
++
++
+     let mut sys = System::new();
+ 
+     if let Some(zeroconf_backend) = setup.zeroconf_backend {
+@@ -2007,6 +2028,40 @@ async fn main() {
+ 
+     loop {
+         tokio::select! {
++            control = control_rx.recv(), if goy_control_enabled => {
++                let Some(control) = control else { goy_control_enabled = false; continue; };
++                let id = control.get("id").and_then(|v| v.as_str()).unwrap_or_default();
++                if id.is_empty() || id.len() > 64 { continue; }
++                let action = control.get("action").and_then(|v| v.as_str()).unwrap_or_default();
++                let result = if let Some(player) = spirc.as_ref() {
++                    match action {
++                        "play" => {
++                            let options = LoadRequestOptions { start_playing: true, ..Default::default() };
++                            let load = if let Some(context) = control.get("context_uri").and_then(|v| v.as_str()) {
++                                Some(LoadRequest::from_context_uri(context.to_owned(), options))
++                            } else if let Some(items) = control.get("uris").and_then(|v| v.as_array()) {
++                                let tracks: Vec<String> = items.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
++                                if tracks.is_empty() || tracks.len()>100 { None } else { Some(LoadRequest::from_tracks(tracks, options)) }
++                            } else { None };
++                            match load {
++                                Some(load) => player.activate().and_then(|_| player.load(load)),
++                                None => Err(librespot::core::Error::invalid_argument("missing context")),
++                            }
++                        },
++                        "resume" => player.activate().and_then(|_| player.play()),
++                        "pause" | "stop" => player.pause(),
++                        "next" => player.next(),
++                        "previous" => player.prev(),
++                        "seek" => match control.get("position_ms").and_then(|v| v.as_u64()) {
++                            Some(position) if position <= 86400000 => player.set_position_ms(position as u32),
++                            _ => Err(librespot::core::Error::invalid_argument("invalid position")),
++                        },
++                        _ => Err(librespot::core::Error::invalid_argument("unsupported command")),
++                    }
++                } else { Err(librespot::core::Error::unavailable("not ready")) };
++                // Only nonce/status cross stderr; never tokens, URIs or provider error text.
++                eprintln!("GOY_CONTROL:{}", serde_json::json!({"id":id,"ok":result.is_ok()}));
++            },
+             credentials = async {
+                 match discovery.as_mut() {
+                     Some(d) => d.next().await,

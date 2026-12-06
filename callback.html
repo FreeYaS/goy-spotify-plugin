@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Подключение Spotify · goy</title>
+<style>body{font:17px system-ui;background:#101319;color:#f5f5f7;display:grid;place-items:center;min-height:90vh;margin:24px}main{max-width:440px}p{line-height:1.6;color:#b8c0ce}button{background:#1ed760;color:#07130b;border:0;padding:14px 22px;border-radius:30px;font:inherit;cursor:pointer}input{box-sizing:border-box;width:100%;margin:12px 0;padding:12px;border-radius:12px;border:1px solid #49515d;background:#191e28;color:inherit}summary{cursor:pointer}details{margin-top:24px}</style></head>
+<body><main><h1>Возвращаемся в goy</h1><p id="status">Передаём подтверждение входа вашей колонке…</p><button id="close" hidden>Закрыть окно</button><details id="manual"><summary>Завершить подключение вручную</summary><p>Скопируйте этот адрес, вернитесь в панель и вставьте его в поле «Вход не вернулся в панель?».</p><input id="return-url" readonly aria-label="Адрес возврата"><button id="copy">Скопировать адрес</button></details></main>
+<script>
+"use strict";
+// Host this exact, dependency-free page at the registered HTTPS redirect URI.
+// This bridge does not receive tokens or know the PKCE verifier. No storage,
+// analytics, third-party scripts or network requests belong on this page.
+const returnURL=location.href;
+const q=new URLSearchParams(location.search);
+document.getElementById("return-url").value=returnURL;
+document.getElementById("copy").onclick=async()=>{const input=document.getElementById("return-url");try{await navigator.clipboard.writeText(input.value);document.getElementById("copy").textContent="Скопировано";}catch{input.focus();input.select();}};
+const result={type:"goy.music.callback",state:q.get("state"),code:q.get("code"),error:q.get("error")};
+history.replaceState(null,"",location.pathname);
+let sent=false;
+try {
+ const encoded=result.state.replace(/-/g,"+").replace(/_/g,"/");
+ const state=JSON.parse(atob(encoded));
+ const origin=new URL(state.origin).origin;
+ if (!/^https?:$/.test(new URL(origin).protocol) || !window.opener || !state.nonce || origin!==state.origin) throw new Error();
+ window.opener.postMessage(result,origin);
+ document.getElementById("status").textContent="Вернитесь в панель goy — она завершит подключение. Это окно можно закрыть.";
+ sent=true;
+} catch { document.getElementById("manual").open=true; document.getElementById("status").textContent="Окно панели недоступно. Скопируйте адрес ниже и завершите подключение в панели."; }
+const close=document.getElementById("close");close.hidden=!sent;close.onclick=()=>window.close();
+</script></body></html>
