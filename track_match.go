@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"net/url"
-	"sort"
 	"strings"
 	"unicode"
 )
@@ -31,7 +30,11 @@ func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artis
 	if title == "" {
 		return nil, errTrackUnclear
 	}
-	queries := []string{strings.TrimSpace(title + " " + artist)}
+	full := strings.TrimSpace(title + " " + artist)
+	queries := []string{full}
+	if containsCyrillic(full) {
+		queries = append(queries, romanizeQuery(full))
+	}
 	if artist == "" {
 		if alternative := withoutTypeWords(title); alternative != title {
 			queries = append(queries, alternative)
@@ -46,6 +49,16 @@ func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artis
 			queries = append(queries, strings.Join(words[:n], " "))
 		}
 	}
+	// Three ordinary Spotify queries at most; reserve two for web spelling hints.
+	unique := []string{}
+	initialSeen := map[string]bool{}
+	for _, q := range queries {
+		if q != "" && !initialSeen[q] && len(unique) < 3 {
+			unique = append(unique, q)
+			initialSeen[q] = true
+		}
+	}
+	queries = unique
 	seenQueries, seenTracks := map[string]bool{}, map[string]bool{}
 	candidates := []item{}
 	allowArtist := artistOnly || (artist == "" && !explicitTrackRequest(raw))
@@ -66,7 +79,7 @@ func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artis
 				searchType = "artist"
 			}
 		}
-		q := url.Values{"q": {query}, "type": {searchType}, "limit": {"5"}}
+		q := url.Values{"q": {query}, "type": {searchType}, "limit": {"10"}}
 		var results struct {
 			Artists struct {
 				Items []item `json:"items"`
@@ -78,9 +91,13 @@ func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artis
 		if err := a.request(ctx, "GET", "/search?"+q.Encode(), nil, &results); err != nil {
 			return nil, err
 		}
+		route := "spotify"
+		if hintsRequested {
+			route = "web-fallback"
+		}
 		if allowArtist {
 			if chosen, ok := chooseArtist(title, results.Artists.Items); ok {
-				a.p.Log.Printf("spotify search selected artist: %s; uri=%s", chosen.Name, chosen.URI)
+				a.p.Log.Printf("spotify search selected artist: %s; uri=%s; search=%s; queries=%d", chosen.Name, chosen.URI, route, len(seenQueries))
 				body, err := playURI(chosen.URI)
 				if err == nil {
 					body.(map[string]any)["expected_artist"] = chosen.Name
@@ -95,7 +112,7 @@ func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artis
 			}
 		}
 		if chosen, ok := chooseTrack(title, artist, candidates); ok && !artistOnly {
-			a.p.Log.Printf("spotify search selected: %s; uri=%s", trackDescription(chosen), chosen.URI)
+			a.p.Log.Printf("spotify search selected: %s; uri=%s; search=%s; queries=%d", trackDescription(chosen), chosen.URI, route, len(seenQueries))
 			return playURI(chosen.URI)
 		}
 		// Discovery hints only extend the catalog query, never supply identity or
@@ -166,60 +183,32 @@ func trackRequest(raw string) (string, string) {
 	return strings.Join(words, " "), ""
 }
 
-type scoredTrack struct {
-	item     item
-	score    float64
-	identity string
-}
-
+// Spotify already ranks relevance, popularity and releases. Keep its order:
+// take the first plausible match rather than rejecting close alternatives or
+// re-ranking covers and different editions with our own confidence margin.
 func chooseTrack(title, artist string, candidates []item) (item, bool) {
-	// A title without an artist uses the first exact title match in Spotify's
-	// relevance order; other candidates still need phonetic disambiguation.
-	if artist == "" {
-		for _, candidate := range candidates {
-			if titleKey(title) == titleKey(baseTitle(candidate.Name)) {
-				return candidate, true
-			}
-		}
-	}
-	ranked := []scoredTrack{}
 	for _, c := range candidates {
-		score := trackScore(title, artist, c)
-		if score < .88 {
+		if !strings.HasPrefix(c.URI, "spotify:track:") {
 			continue
 		}
-		names := []string{}
-		for _, a := range c.Artists {
-			names = append(names, normalizeName(a.Name))
-		}
-		ranked = append(ranked, scoredTrack{c, score, titleKey(baseTitle(c.Name)) + "/" + strings.Join(names, "/")})
-	}
-	sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].score > ranked[j].score })
-	if len(ranked) == 0 {
-		if artist == "" {
-			if alternative := withoutTypeWords(title); alternative != title {
-				return chooseTrack(alternative, "", candidates)
-			}
-		}
-		return item{}, false
-	}
-	for _, r := range ranked[1:] {
-		if r.identity != ranked[0].identity && ranked[0].score-r.score < .08 {
-			return item{}, false
+		if trackScore(title, artist, c) >= .70 {
+			return c, true
 		}
 	}
-	return ranked[0].item, true
+	if artist == "" {
+		if alternative := withoutTypeWords(title); alternative != title {
+			return chooseTrack(alternative, "", candidates)
+		}
+	}
+	return item{}, false
 }
 func trackScore(title, artist string, c item) float64 {
 	scorePair := func(t, a string) float64 {
 		ts := titleScore(t, baseTitle(c.Name))
-		if ts < .86 {
+		if ts < .72 {
 			return 0
 		}
 		if a == "" {
-			if ts < .94 {
-				return 0
-			}
 			return ts
 		}
 		as := 0.0
@@ -234,7 +223,7 @@ func trackScore(title, artist string, c item) float64 {
 				as = math.Max(as, nameScore(strings.Join(aw[1:], " "), ar.Name)*.97)
 			}
 		}
-		if as < .73 {
+		if as < .65 {
 			return 0
 		}
 		return .65*ts + .35*as
@@ -417,24 +406,30 @@ func titleScore(a, b string) float64 {
 	return math.Max(nameScore(a, b), nameScore(titleKey(a), titleKey(b)))
 }
 func chooseArtist(raw string, candidates []item) (item, bool) {
-	best := item{}
-	score, second := 0.0, 0.0
 	for _, c := range candidates {
 		if !strings.HasPrefix(c.URI, "spotify:artist:") {
 			continue
 		}
-		s := nameScore(raw, c.Name)
-		if s > score {
-			if normalizeName(c.Name) != normalizeName(best.Name) {
-				second = score
-			}
-			best, score = c, s
-		} else if normalizeName(c.Name) != normalizeName(best.Name) {
-			second = math.Max(second, s)
+		score := nameScore(raw, c.Name)
+		if score == 1 || (score >= .70 && len(normalizeName(raw)) >= 6) {
+			return c, true
 		}
 	}
-	if score == 1 {
-		return best, true
+	return item{}, false
+}
+
+func containsCyrillic(s string) bool {
+	for _, r := range s {
+		if unicode.In(r, unicode.Cyrillic) {
+			return true
+		}
 	}
-	return best, score >= .73 && score-second >= .10 && len(normalizeName(raw)) >= 6
+	return false
+}
+func romanizeQuery(s string) string {
+	words := strings.Fields(s)
+	for i, w := range words {
+		words[i] = normalizeName(w)
+	}
+	return strings.Join(words, " ")
 }

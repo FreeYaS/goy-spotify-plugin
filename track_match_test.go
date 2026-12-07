@@ -36,7 +36,7 @@ func TestGroundedTrackMatching(t *testing.T) {
 		{"Daft Punk Get Lucky", []item{song("Get Lucky", "Daft Punk", "b")}, "b"},
 		{"Включи гитлаки группы дафт панк", []item{song("Get Lucky", "Daft Punk", "b")}, "b"},
 		{"Enjoy the Silence группы Depeche Mode", []item{song("Enjoy the Silence", "Depeche Mode", "b")}, "b"},
-		{"Get Lacky", []item{song("Get Lucky", "One", "a"), song("Get Licky", "Two", "b")}, ""},
+		{"Get Lacky", []item{song("Get Lucky", "One", "a"), song("Get Licky", "Two", "b")}, "a"},
 		{"Hurt", []item{song("Hurt", "Nine Inch Nails", "a"), song("Hurt", "Johnny Cash", "b")}, "a"},
 		{"дробовик руб вывалил склад", []item{song("SILK ROAD FREESTYLE", "SIDODGI DUBOSHIT", "a")}, ""},
 		{"Дробовик группы Сидорам", []item{song("Дробовик", "VELIAL SQUAD", "b")}, ""},
@@ -159,5 +159,74 @@ func TestExplicitSongCannotBecomeArtist(t *testing.T) {
 	})
 	if _, err := a.resolveTrack(context.Background(), "Dream Theatre", "Включи песню Dream Theatre"); err == nil {
 		t.Fatal("missing track accepted")
+	}
+}
+
+func TestSpotifySearchAcceptsSpokenSpellingWithoutWeb(t *testing.T) {
+	a := testApp(t)
+	a.searchHints = func(context.Context, string) ([]string, error) {
+		t.Fatal("web fallback called despite relevant Spotify result")
+		return nil, nil
+	}
+	calls := 0
+	first := song("Flower In A Hurricane (feat. collaborators)", "Justice", "a")
+	first.Artists = append(first.Artists, struct {
+		Name string `json:"name"`
+	}{"Grand Theft Auto VI"})
+	edition := song("Flower In A Hurricane (feat. other collaborators)", "Justice", "b")
+	cover := song("Flower In A Hurricane", "Another Artist", "c")
+	a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if q := r.URL.Query().Get("q"); q != "flour in the hurricane" {
+			t.Fatalf("unnecessary rewritten query %q", q)
+		}
+		b, _ := json.Marshal(map[string]any{"tracks": map[string]any{"items": []item{first, edition, cover}}})
+		return response(200, string(b)), nil
+	})
+	out, err := a.resolveTrack(context.Background(), "Unheard Artist - Other Song", "Включив flour in the hurricane.")
+	b, _ := json.Marshal(out)
+	if err != nil || calls != 1 || !strings.Contains(string(b), first.URI) {
+		t.Fatal(string(b), err, calls)
+	}
+}
+
+func TestPermissiveMatchingKeepsSpotifyOrderAndExplicitArtist(t *testing.T) {
+	first := song("Dreaming Lites", "First Artist", "a")
+	second := song("Dreaming Lights", "Second Artist", "b")
+	chosen, ok := chooseTrack("Dreaming Lghts", "", []item{first, second})
+	if !ok || chosen.URI != first.URI {
+		t.Fatal("Spotify relevance order lost", chosen, ok)
+	}
+	chosen, ok = chooseTrack("Dreaming Lghts", "Second Artist", []item{first, second})
+	if !ok || chosen.URI != second.URI {
+		t.Fatal("explicit artist ignored", chosen, ok)
+	}
+	if _, ok = chooseTrack("QZXVNVLKRT", "QZXVNVLKRT", []item{first, second}); ok {
+		t.Fatal("wholly unrelated result accepted")
+	}
+}
+
+func TestNativeSearchTransliteratesBeforeWeb(t *testing.T) {
+	a := testApp(t)
+	a.searchHints = func(context.Context, string) ([]string, error) {
+		t.Fatal("web used before Spotify transliteration")
+		return nil, nil
+	}
+	queries := []string{}
+	a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		q := r.URL.Query().Get("q")
+		queries = append(queries, q)
+		rows := []item{}
+		if q == "slipnot" {
+			rows = []item{{URI: "spotify:artist:" + strings.Repeat("a", 22), Name: "Slipknot"}}
+		}
+		b, _ := json.Marshal(map[string]any{"artists": map[string]any{"items": rows}})
+		return response(200, string(b)), nil
+	})
+	if _, err := a.resolveTrack(context.Background(), "unheard", "Включи Слипнот"); err != nil {
+		t.Fatal(err)
+	}
+	if len(queries) != 2 || queries[0] != "слипнот" || queries[1] != "slipnot" {
+		t.Fatal(queries)
 	}
 }
