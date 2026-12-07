@@ -64,7 +64,7 @@ mkdir -p "$OUT"
 cp "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/librespot" "$OUT/librespot"
 cp "$SRC/LICENSE" "$OUT/LICENSE.librespot"
 cp "$PATCH" "$OUT/librespot-goy.patch"
-cp "$ROOT/plugin.json" "$ROOT/publisher.json" "$OUT/"
+cp "$ROOT/plugin.json" "$ROOT/publisher.json" "$ROOT/LICENSE" "$OUT/"
 printf '%s\n' "$PIN" > "$OUT/LIBRESPOT_COMMIT"
 # Do not install on a speaker or publish the OAuth callback as a build side effect.
 printf 'Plugin package: %s\nHosted callback: %s\n' "$OUT" "$ROOT/callback.html"

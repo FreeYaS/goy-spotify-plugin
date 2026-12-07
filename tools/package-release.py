@@ -17,7 +17,7 @@ with (args.out/name).open('wb') as raw:
     with gzip.GzipFile(filename='', mode='wb', fileobj=raw, mtime=epoch) as gz:
         with tarfile.open(fileobj=gz, mode='w') as archive:
             for file in ['LICENSE', 'plugin.json', 'publisher.json', 'runtime.json', 'runtime.tar.gz', 'spotify']:
-                path = args.input/file
+                path = root/file if file == 'LICENSE' else args.input/file
                 info = archive.gettarinfo(str(path), arcname=file)
                 info.uid = info.gid = 0
                 info.uname = info.gname = ''

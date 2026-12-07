@@ -25,5 +25,5 @@ with tarfile.open(out/'runtime.tar.gz','w:gz') as archive:
 (out/'runtime.json').write_text(json.dumps({'sha256':hashlib.sha256((out/'runtime.tar.gz').read_bytes()).hexdigest(),'architecture':'linux-arm64','format':1})+'\n')
 PY
 (cd "$ROOT" && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$OUT/spotify" .)
-cp "$ROOT/plugin.json" "$ROOT/publisher.json" "$OUT/"
+cp "$ROOT/plugin.json" "$ROOT/publisher.json" "$ROOT/LICENSE" "$OUT/"
 printf 'Local Soloist plugin package: %s\n' "$OUT"
