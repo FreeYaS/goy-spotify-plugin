@@ -29,7 +29,7 @@ func TestGroundedTrackMatching(t *testing.T) {
 		{"Enjoy the Silence трек", []item{song("Enjoy the Silence", "Depeche Mode", "b")}, "b"},
 		{"Плечи группы Кто-то", []item{song("Плечи", "Кто-то", "b")}, "b"},
 		{"Включи песню дробовик руб вывалил склад", []item{song("SILK ROAD FREESTYLE", "SIDODGI DUBOSHIT", "a"), song("Дробовик", "VELIAL SQUAD", "b")}, "b"},
-		{"Включи песни дробовик грубо валял склад", []item{song("Дробовик", "Другой артист", "a"), song("Дробовик", "VELIAL SQUAD", "b")}, "b"},
+		{"Включи песни дробовик грубо валял склад", []item{song("Дробовик", "Другой артист", "a"), song("Дробовик", "VELIAL SQUAD", "b")}, "a"},
 		{"Дробовик группы велил скват", []item{song("Дробовик", "VELIAL SQUAD", "b")}, "b"},
 		{"Включи песню Кукушка группы Кино", []item{song("Кукушка", "Полина Гагарина", "a"), song("Кукушка", "Кино", "b")}, "b"},
 		{"Get Lucky Daft Punk", []item{song("Get Lucky (feat. Pharrell Williams)", "Daft Punk", "b")}, "b"},
@@ -39,7 +39,7 @@ func TestGroundedTrackMatching(t *testing.T) {
 		{"Get Lacky", []item{song("Get Lucky", "One", "a"), song("Get Licky", "Two", "b")}, "a"},
 		{"Hurt", []item{song("Hurt", "Nine Inch Nails", "a"), song("Hurt", "Johnny Cash", "b")}, "a"},
 		{"дробовик руб вывалил склад", []item{song("SILK ROAD FREESTYLE", "SIDODGI DUBOSHIT", "a")}, ""},
-		{"Дробовик группы Сидорам", []item{song("Дробовик", "VELIAL SQUAD", "b")}, ""},
+		{"Дробовик группы Сидорам", []item{song("Дробовик", "VELIAL SQUAD", "b")}, "b"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.source, func(t *testing.T) {
@@ -52,9 +52,6 @@ func TestGroundedTrackMatching(t *testing.T) {
 				return
 			}
 			if !ok || got.URI != "spotify:track:"+strings.Repeat(tc.want, 22) {
-				for _, c := range tc.candidates {
-					t.Log(c.Name, trackScore(title, artist, c))
-				}
 				t.Fatalf("matching failed: title=%q artist=%q got=%s", title, artist, got.URI)
 			}
 		})
@@ -228,5 +225,81 @@ func TestNativeSearchTransliteratesBeforeWeb(t *testing.T) {
 	}
 	if len(queries) != 2 || queries[0] != "слипнот" || queries[1] != "slipnot" {
 		t.Fatal(queries)
+	}
+}
+
+func TestDamagedArtistDoesNotRejectIntactSongTitle(t *testing.T) {
+	a := testApp(t)
+	a.searchHints = func(context.Context, string) ([]string, error) {
+		t.Fatal("intact title from Spotify sent to web")
+		return nil, nil
+	}
+	want := song("Дробовик", "VELIAL SQUAD", "a")
+	calls := 0
+	a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		calls++
+		b, _ := json.Marshal(map[string]any{"tracks": map[string]any{"items": []item{want, song("Дробовик", "Another Artist", "b")}}})
+		return response(200, string(b)), nil
+	})
+	out, err := a.resolveTrack(context.Background(), "Unheard Artist", "Включи выловской дробовик.")
+	b, _ := json.Marshal(out)
+	if err != nil || calls != 1 || !strings.Contains(string(b), want.URI) {
+		t.Fatal(string(b), err, calls)
+	}
+}
+
+func TestWebResolvedPairIsNotComparedWithDamagedSpeech(t *testing.T) {
+	for _, source := range []string{"Включи выловской дробовик.", "Включи песню искажённое название группы невнятное имя"} {
+		t.Run(source, func(t *testing.T) {
+			a := testApp(t)
+			hints := 0
+			a.searchHints = func(context.Context, string) ([]string, error) {
+				hints++
+				return []string{"Velial Squad Дробовик"}, nil
+			}
+			want := song("Дробовик", "VELIAL SQUAD", "a")
+			a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				tracks := []item{song("Unrelated catalog item", "Other Artist", "b")}
+				if r.URL.Query().Get("q") == "Velial Squad Дробовик" {
+					tracks = []item{want}
+				}
+				b, _ := json.Marshal(map[string]any{"tracks": map[string]any{"items": tracks}})
+				return response(200, string(b)), nil
+			})
+			out, err := a.resolveTrack(context.Background(), "Invented historical artist", source)
+			b, _ := json.Marshal(out)
+			if err != nil || hints != 1 || !strings.Contains(string(b), want.URI) {
+				t.Fatal(string(b), err, hints)
+			}
+		})
+	}
+}
+
+func TestResolvedSpellingMayRepeatAnEmptyNativeQuery(t *testing.T) {
+	a := testApp(t)
+	calls := 0
+	a.searchHints = func(context.Context, string) ([]string, error) { return []string{"AuroraSignal"}, nil }
+	a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		calls++
+		tracks := []item{}
+		if calls == 2 {
+			tracks = []item{song("AuroraSignal", "Catalog Artist", "a")}
+		}
+		b, _ := json.Marshal(map[string]any{"tracks": map[string]any{"items": tracks}})
+		return response(200, string(b)), nil
+	})
+	if _, err := a.resolveTrack(context.Background(), "ignored", "Включи AuroraSignal"); err != nil || calls != 2 {
+		t.Fatal(err, calls)
+	}
+}
+
+func TestWebResultStillNeedsPlayableSpotifyEntity(t *testing.T) {
+	a := testApp(t)
+	a.searchHints = func(context.Context, string) ([]string, error) { return []string{"Corrected catalog spelling"}, nil }
+	a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		return response(200, `{"tracks":{"items":[{"name":"bad uri","uri":"spotify:track:invalid"}]}}`), nil
+	})
+	if _, err := a.resolveTrack(context.Background(), "ignored", "Включи QZXVNVLKRT"); err == nil {
+		t.Fatal("web text without valid Spotify item became playback")
 	}
 }

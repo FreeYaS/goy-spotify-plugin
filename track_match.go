@@ -12,8 +12,9 @@ import (
 
 var errTrackUnclear = errors.New("Не удалось уверенно найти музыку. Уточните название песни или исполнителя; музыка не изменена.")
 
-// Search candidates come from Spotify; only the original request is evidence
-// for choosing them. In particular, a model-proposed artist is never evidence.
+// Initial queries come from the current utterance, never a dialog model's
+// proposed artist. Web-resolved spellings become new Spotify queries and are
+// not compared again to the original, potentially damaged ASR text.
 func (a *app) resolveTrack(ctx context.Context, proposal, source string) (any, error) {
 	return a.resolveCatalog(ctx, proposal, source, false)
 }
@@ -60,18 +61,25 @@ func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artis
 	}
 	queries = unique
 	seenQueries, seenTracks := map[string]bool{}, map[string]bool{}
+	resolvedQueries := map[string]bool{}
+	resolvedSeen := map[string]bool{}
+	requestCount := 0
 	candidates := []item{}
 	allowArtist := artistOnly || (artist == "" && !explicitTrackRequest(raw))
 	hintsRequested := false
 	for i := 0; i < len(queries); i++ {
 		query := queries[i]
-		if len(seenQueries) >= 5 {
+		if requestCount >= 5 {
 			break
 		}
-		if seenQueries[query] {
+		if seenQueries[query] && (!resolvedQueries[query] || resolvedSeen[query]) {
 			continue
 		}
 		seenQueries[query] = true
+		if resolvedQueries[query] {
+			resolvedSeen[query] = true
+		}
+		requestCount++
 		searchType := "track"
 		if allowArtist {
 			searchType = "track,artist"
@@ -92,18 +100,29 @@ func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artis
 			return nil, err
 		}
 		route := "spotify"
-		if hintsRequested {
+		if resolvedQueries[query] {
 			route = "web-fallback"
 		}
-		if allowArtist {
-			if chosen, ok := chooseArtist(title, results.Artists.Items); ok {
-				a.p.Log.Printf("spotify search selected artist: %s; uri=%s; search=%s; queries=%d", chosen.Name, chosen.URI, route, len(seenQueries))
-				body, err := playURI(chosen.URI)
-				if err == nil {
-					body.(map[string]any)["expected_artist"] = chosen.Name
-				}
-				return body, err
+		selectionTitle := title
+		if resolvedQueries[query] {
+			selectionTitle = query
+		}
+		var selectedArtist item
+		artistFound := false
+		if artistOnly && resolvedQueries[query] {
+			selectedArtist, artistFound = firstCatalogItem(results.Artists.Items, "artist")
+		} else if allowArtist {
+			selectedArtist, artistFound = chooseArtist(selectionTitle, results.Artists.Items)
+		}
+		if artistFound {
+			chosen := selectedArtist
+
+			a.p.Log.Printf("spotify search selected artist: %s; uri=%s; search=%s; queries=%d", chosen.Name, chosen.URI, route, requestCount)
+			body, err := playURI(chosen.URI)
+			if err == nil {
+				body.(map[string]any)["expected_artist"] = chosen.Name
 			}
+			return body, err
 		}
 		for _, candidate := range results.Tracks.Items {
 			if !seenTracks[candidate.URI] && strings.HasPrefix(candidate.URI, "spotify:track:") {
@@ -111,12 +130,18 @@ func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artis
 				seenTracks[candidate.URI] = true
 			}
 		}
-		if chosen, ok := chooseTrack(title, artist, candidates); ok && !artistOnly {
-			a.p.Log.Printf("spotify search selected: %s; uri=%s; search=%s; queries=%d", trackDescription(chosen), chosen.URI, route, len(seenQueries))
+		selectedTrack, trackFound := item{}, false
+		if resolvedQueries[query] {
+			selectedTrack, trackFound = firstCatalogItem(results.Tracks.Items, "track")
+		} else {
+			selectedTrack, trackFound = chooseTrack(title, artist, candidates)
+		}
+		if chosen, ok := selectedTrack, trackFound; ok && !artistOnly {
+			a.p.Log.Printf("spotify search selected: %s; uri=%s; search=%s; queries=%d", trackDescription(chosen), chosen.URI, route, requestCount)
 			return playURI(chosen.URI)
 		}
-		// Discovery hints only extend the catalog query, never supply identity or
-		// an artist as evidence. Final selection still compares Spotify to raw speech.
+		// The web result resolves spelling/word order. Spotify remains the
+		// source of playable URIs; do not reapply ASR similarity to this query.
 		if i == len(queries)-1 && !hintsRequested && a.searchHints != nil {
 			hintsRequested = true
 			hints, err := a.searchHints(ctx, raw)
@@ -126,9 +151,10 @@ func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artis
 						break
 					}
 					hint = strings.TrimSpace(hint)
-					if hint != "" && !seenQueries[hint] && len([]rune(hint)) <= 100 && !strings.Contains(hint, ":") && nameScore(title+" "+artist, hint) >= .55 {
+					if hint != "" && !resolvedQueries[hint] && len([]rune(hint)) <= 100 {
 						a.p.Log.Printf("spotify discovery query: %q", hint)
 						queries = append(queries, hint)
+						resolvedQueries[hint] = true
 					}
 				}
 			}
@@ -183,63 +209,57 @@ func trackRequest(raw string) (string, string) {
 	return strings.Join(words, " "), ""
 }
 
-// Spotify already ranks relevance, popularity and releases. Keep its order:
-// take the first plausible match rather than rejecting close alternatives or
-// re-ranking covers and different editions with our own confidence margin.
+// Spotify owns the ranking. This is only a discovery check for an unresolved
+// utterance, not a title/artist confidence gate. An intact song title can be
+// anywhere in speech even when the adjacent artist name is badly recognized.
 func chooseTrack(title, artist string, candidates []item) (item, bool) {
-	for _, c := range candidates {
-		if !strings.HasPrefix(c.URI, "spotify:track:") {
-			continue
-		}
-		if trackScore(title, artist, c) >= .70 {
-			return c, true
+	if artist != "" {
+		for _, c := range candidates {
+			for _, ar := range c.Artists {
+				if normalizeName(ar.Name) == normalizeName(artist) && relatedTitle(title, c.Name) && strings.HasPrefix(c.URI, "spotify:track:") {
+					return c, true
+				}
+			}
 		}
 	}
-	if artist == "" {
-		if alternative := withoutTypeWords(title); alternative != title {
-			return chooseTrack(alternative, "", candidates)
+	for _, c := range candidates {
+		if strings.HasPrefix(c.URI, "spotify:track:") && relatedTitle(title, c.Name) {
+			return c, true
 		}
 	}
 	return item{}, false
 }
-func trackScore(title, artist string, c item) float64 {
-	scorePair := func(t, a string) float64 {
-		ts := titleScore(t, baseTitle(c.Name))
-		if ts < .72 {
-			return 0
-		}
-		if a == "" {
-			return ts
-		}
-		as := 0.0
-		for _, ar := range c.Artists {
-			as = math.Max(as, nameScore(a, ar.Name))
-		}
-		// ASR may merge a short connector into an artist name. Compare one
-		// leading spoken token less only with a strong independently matched title.
-		aw := strings.Fields(a)
-		if len(aw) > 2 && ts >= .97 {
-			for _, ar := range c.Artists {
-				as = math.Max(as, nameScore(strings.Join(aw[1:], " "), ar.Name)*.97)
+
+func firstCatalogItem(candidates []item, kind string) (item, bool) {
+	for _, c := range candidates {
+		if strings.HasPrefix(c.URI, "spotify:"+kind+":") {
+			if _, err := playURI(c.URI); err == nil {
+				return c, true
 			}
 		}
-		if as < .65 {
-			return 0
-		}
-		return .65*ts + .35*as
 	}
-	if artist != "" {
-		return scorePair(title, artist)
-	}
-	best := scorePair(title, "")
-	words := strings.Fields(title)
-	for i := 1; i < len(words); i++ {
-		left, right := strings.Join(words[:i], " "), strings.Join(words[i:], " ")
-		best = math.Max(best, scorePair(left, right))
-		best = math.Max(best, scorePair(right, left))
-	}
-	return best
+	return item{}, false
 }
+
+func relatedTitle(query, candidate string) bool {
+	candidate = baseTitle(candidate)
+	words := strings.Fields(withoutTypeWords(query))
+	size := len(strings.Fields(candidate))
+	if titleScore(query, candidate) >= .60 {
+		return true
+	}
+	// Compare title-sized phrases, without requiring the remaining words to
+	// resemble a catalog artist. No artist/song aliases or per-name rules.
+	if size > 0 && size <= len(words) {
+		for i := 0; i+size <= len(words); i++ {
+			if titleScore(strings.Join(words[i:i+size], " "), candidate) >= .70 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func baseTitle(s string) string {
 	if i := strings.IndexAny(s, "(["); i > 0 {
 		return strings.TrimSpace(s[:i])
@@ -249,7 +269,7 @@ func baseTitle(s string) string {
 
 // Script-independent name comparison, without a dictionary of artists/songs.
 // Romanization and a conservative consonant comparison handle spoken foreign
-// names; a margin between candidates is still required above.
+// names during initial discovery; resolved queries use Spotify ranking directly.
 func normalizeName(s string) string {
 	const ru = "абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
 	roman := []string{"a", "b", "v", "g", "d", "e", "e", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p", "r", "s", "t", "u", "f", "h", "ts", "ch", "sh", "shch", "", "y", "", "e", "yu", "ya"}
