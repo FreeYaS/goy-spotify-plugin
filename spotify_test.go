@@ -274,7 +274,7 @@ func TestLocalCallbackWithoutExternalServer(t *testing.T) {
 		t.Fatal("manual steps not advertised")
 	}
 	u, _ := url.Parse(out.(goyplugin.ServiceStatus).URL)
-	if u.Query().Get("redirect_uri") != "http://127.0.0.1:18080/api/music/services/spotify/callback" {
+	if u.Query().Get("redirect_uri") != "http://127.0.0.1:18080/api/services/spotify/callback" {
 		t.Fatal("external callback required")
 	}
 	a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -298,7 +298,7 @@ func TestManualPhoneCallbackOriginAndAddress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.pending.redirect != "http://127.0.0.1:18080/api/music/services/spotify/callback" {
+	if a.pending.redirect != "http://127.0.0.1:18080/api/services/spotify/callback" {
 		t.Fatal("LAN HTTP callback sent to Spotify")
 	}
 	if _, err = a.service(context.Background(), goyplugin.ServiceRequest{Action: "callback", Origin: "http://192.168.1.3:8080", CallbackURL: "https://other.example/?code=not-ours&state=" + a.pending.state}); err == nil {
@@ -347,7 +347,7 @@ func TestSetupInstructionsUseConfiguredAppAndExactCallback(t *testing.T) {
 		t.Fatal("displayed URI differs from authorization URI")
 	}
 	a.pub.RedirectURI = ""
-	if got := a.status("http://127.0.0.1:19000").Setup[1].Value; got != "http://127.0.0.1:19000/api/music/services/spotify/callback" {
+	if got := a.status("http://127.0.0.1:19000").Setup[1].Value; got != "http://127.0.0.1:19000/api/services/spotify/callback" {
 		t.Fatal("loopback port not updated", got)
 	}
 }

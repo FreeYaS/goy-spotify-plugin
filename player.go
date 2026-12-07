@@ -220,11 +220,13 @@ func (a *app) syncPlayback(ctx context.Context) error {
 		if len(p.Item.Album.Images) > 0 {
 			state.Track.Image = p.Item.Album.Images[len(p.Item.Album.Images)-1].URL
 		}
-		state.Track.Liked = a.last.Track.URI == state.Track.URI && a.last.Track.Liked
+		if a.last.Track.URI == state.Track.URI {
+			state.Track.Liked = a.last.Track.Liked
+		}
 		if a.last.Track.URI != state.Track.URI {
 			var liked []bool
 			if err := a.request(ctx, "GET", "/me/library/contains?uris="+url.QueryEscape(state.Track.URI), nil, &liked); err == nil && len(liked) > 0 {
-				state.Track.Liked = liked[0]
+				state.Track.Liked = &liked[0]
 			}
 		}
 	}
@@ -234,12 +236,89 @@ func (a *app) syncPlayback(ctx context.Context) error {
 	a.last = state
 	return nil
 }
+
+// A new command cancels the previous search before waiting for session state.
+// Network work is serialized, but accepting play never waits on the account lock.
+func (a *app) cancelOperation() {
+	a.operationMu.Lock()
+	defer a.operationMu.Unlock()
+	a.operationSeq++
+	if a.operationCancel != nil {
+		a.operationCancel()
+		a.operationCancel = nil
+	}
+}
 func (a *app) command(ctx context.Context, c goyplugin.MediaCommand) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.commandLocked(ctx, c)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	a.operationMu.Lock()
+	a.operationSeq++
+	seq := a.operationSeq
+	if a.operationCancel != nil {
+		a.operationCancel()
+	}
+	operation, cancel := context.WithTimeout(a.ctx, 20*time.Second)
+	a.operationCancel = cancel
+	a.operationMu.Unlock()
+	execute := func() error {
+		defer cancel()
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if err := operation.Err(); err != nil {
+			return err
+		}
+		if c.Action == "play" {
+			a.reportOperation(operation, true, "")
+		}
+		err := a.commandLocked(operation, c)
+		a.operationMu.Lock()
+		current := seq == a.operationSeq
+		a.operationMu.Unlock()
+		if !current {
+			return err
+		}
+		if operation.Err() != nil {
+			reportCtx, stop := context.WithTimeout(a.ctx, time.Second)
+			defer stop()
+			a.lastError = "Spotify не завершил запрос вовремя. Повторите просьбу."
+			a.reportOperation(reportCtx, false, a.lastError)
+			return operation.Err()
+		}
+		if err != nil {
+			a.lastError = err.Error()
+			a.reportOperation(operation, false, err.Error())
+		} else {
+			a.lastError = ""
+			a.reportOperation(operation, false, "")
+		}
+		return err
+	}
+	if c.Action == "play" {
+		a.operationWG.Add(1)
+		go func() { defer a.operationWG.Done(); _ = execute() }()
+		return nil
+	}
+	// Short native controls keep their immediate error/result contract.
+	return execute()
+}
+func (a *app) reportOperation(ctx context.Context, pending bool, message string) {
+	state := a.last
+	if state.Player == "" {
+		state = goyplugin.MediaState{Player: "spotify", Name: "Spotify", State: goyplugin.MediaStopped, Can: capabilities}
+	}
+	state.Pending = pending
+	state.Error = message
+	if a.p.MediaUpdate(ctx, state) == nil {
+		a.last = state
+	}
 }
 func (a *app) commandLocked(ctx context.Context, c goyplugin.MediaCommand) error {
+	var normalizeErr error
+	c, normalizeErr = normalizeRequest(c, a.last.Track.Artist)
+	if normalizeErr != nil {
+		return normalizeErr
+	}
 	if c.Action == "play" && c.Kind == "artist" && c.Source != "" && !explicitTrackRequest(c.Source) && !groundedArtistEvidence(c.Source, c.Query, a.last.Track.Artist) {
 		return errors.New("Исполнитель не подтверждён исходной фразой. Уточните имя группы или исполнителя; музыка не изменена.")
 	}
@@ -271,7 +350,8 @@ func (a *app) commandLocked(ctx context.Context, c goyplugin.MediaCommand) error
 			return err
 		}
 		if a.last.Track.URI == current.Item.URI {
-			a.last.Track.Liked = c.Action == "like"
+			liked := c.Action == "like"
+			a.last.Track.Liked = &liked
 			if err = a.p.MediaUpdate(ctx, a.last); err != nil {
 				return err
 			}
@@ -311,6 +391,9 @@ func (a *app) commandLocked(ctx context.Context, c goyplugin.MediaCommand) error
 		command.PositionMS = int64(c.Position * 1000)
 	default:
 		return errors.New("Spotify не поддерживает это действие")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if a.useSoloist {
 		if err := a.soloistCommand(ctx, command); err != nil {

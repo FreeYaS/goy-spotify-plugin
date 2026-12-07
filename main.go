@@ -26,6 +26,10 @@ type publisher struct {
 }
 
 type app struct {
+	operationWG                    sync.WaitGroup
+	operationMu                    sync.Mutex
+	operationCancel                context.CancelFunc
+	operationSeq                   uint64
 	useSoloist                     bool
 	autoplay                       bool
 	soloistKey                     string
@@ -108,6 +112,8 @@ func main() {
 	}
 	err := p.Serve(ctx, os.Stdin, os.Stdout)
 	a.cancel()
+	a.cancelOperation()
+	a.operationWG.Wait()
 	a.mu.Lock()
 	a.stopReceiver()
 	if a.localProxy != nil {

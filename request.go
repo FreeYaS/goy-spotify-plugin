@@ -1,0 +1,63 @@
+package main
+
+import (
+	"errors"
+	"github.com/FreeYaS/goy-core/pkg/goyplugin"
+	"strings"
+)
+
+// Only the utterance or an explicit reference to the current artist can provide
+// search evidence. No hardcoded song/artist dictionary and no global history cuts.
+func normalizeRequest(c goyplugin.MediaCommand, currentArtist string) (goyplugin.MediaCommand, error) {
+	if c.Action != "play" || strings.TrimSpace(c.Source) == "" {
+		return c, nil
+	}
+	raw := strings.ToLower(strings.TrimSpace(c.Source))
+	for _, ref := range []string{"этого исполнителя", "этой группы", "его песню", "его песни", "её песню", "ее песню", "её песни", "ее песни"} {
+		if strings.Contains(raw, ref) {
+			if currentArtist == "" {
+				return c, errors.New("Сейчас нет исполнителя, на которого можно сослаться. Уточните имя.")
+			}
+			c.Kind = "artist"
+			c.Query = currentArtist
+			c.Source = ""
+			return c, nil
+		}
+	}
+	// An explicit conversational reference authorizes resolving the model's
+	// proposal from dialog history. Ordinary named requests never use that path.
+	if strings.Contains(raw, "котор") && (strings.Contains(raw, "советов") || strings.Contains(raw, "назвал")) {
+		if strings.TrimSpace(c.Query) == "" {
+			return c, errTrackUnclear
+		}
+		c.Kind = "track"
+		c.Source = ""
+		return c, nil
+	}
+	title, artist := trackRequest(c.Source)
+	if favoritePlaylistQuery(title) {
+		c.Kind = "favorites"
+		c.Query = ""
+		return c, nil
+	}
+	words := strings.Fields(title)
+	if len(words) > 1 {
+		kinds := map[string]string{"плейлист": "playlist", "альбом": "album", "жанр": "genre", "исполнителя": "artist", "группу": "artist"}
+		if kind := kinds[words[0]]; kind != "" {
+			c.Kind = kind
+			c.Query = strings.Join(words[1:], " ")
+			return c, nil
+		}
+	}
+	if artist != "" || explicitTrackRequest(c.Source) {
+		c.Kind = "track"
+		return c, nil
+	}
+	if c.Kind == "artist" && !groundedArtistEvidence(c.Source, c.Query, currentArtist) {
+		c.Kind = "track"
+	}
+	if c.Kind != "track" && title != "" {
+		c.Query = title
+	}
+	return c, nil
+}

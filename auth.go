@@ -33,8 +33,8 @@ type token struct {
 	ClientID string    `json:"client_id,omitempty"`
 }
 type pendingLogin struct {
-	state, verifier, redirect, origin string
-	expires                           time.Time
+	state, verifier, redirect, origin, url string
+	expires                                time.Time
 }
 
 func randomString() (string, error) {
@@ -75,9 +75,9 @@ func (a *app) redirectURI(origin string) string {
 		return a.pub.RedirectURI
 	}
 	if validOrigin(origin) {
-		return strings.TrimRight(origin, "/") + "/api/music/services/spotify/callback"
+		return strings.TrimRight(origin, "/") + "/api/services/spotify/callback"
 	}
-	return "http://127.0.0.1:18080/api/music/services/spotify/callback"
+	return "http://127.0.0.1:18080/api/services/spotify/callback"
 }
 func (a *app) status(origins ...string) goyplugin.ServiceStatus {
 	origin := ""
@@ -97,8 +97,8 @@ func (a *app) status(origins ...string) goyplugin.ServiceStatus {
 	}
 	s.Wizard = []goyplugin.ServiceWizardStep{
 		{ID: "account", Title: "Ваше Spotify-приложение", Text: "Введите Client ID своего приложения. Client Secret можно оставить пустым: используется PKCE.", Fields: []string{"client_id", "client_secret"}, Action: "configure", Instructions: []goyplugin.ServiceSetupStep{{Title: "Spotify Developer Dashboard", URL: appURL}}},
-		{ID: "network", Title: "Подключение и регион", Text: "Выберите полный Spotify-прокси, чтобы трафик плагина выходил через его сервер. Страна аккаунта, Premium и разрешения приложения по-прежнему проверяются Spotify.", Fields: []string{"transport_mode", "gateway_url", "gateway_key"}, Action: "configure", RequireReady: true, CheckAction: "probe"},
-		{ID: "redirect", Title: "Настройте возврат после входа", Text: "Откройте настройки своего приложения, добавьте адрес в Redirect URIs и нажмите Add → Save. Повторять при обычном перезапуске не нужно. Другой адрес можно задать в настройках плагина.", Instructions: []goyplugin.ServiceSetupStep{{Title: "Открыть своё приложение", URL: appURL}, {Title: "Скопируйте Redirect URI", Value: a.redirectURI(origin)}}, Action: "configure", RequireReady: true},
+		{ID: "network", Title: "Подключение и регион", Text: "Выберите полный Spotify-прокси, чтобы трафик плагина выходил через его сервер. Страна аккаунта, Premium и разрешения приложения по-прежнему проверяются Spotify.", Fields: []string{"transport_mode", "gateway_url", "gateway_key"}, Action: "configure", RequireReady: false, CheckAction: "probe"},
+		{ID: "redirect", Title: "Настройте возврат после входа", Text: "Откройте настройки своего приложения, добавьте адрес в Redirect URIs и нажмите Add → Save. Повторять при обычном перезапуске не нужно. Другой адрес можно задать в настройках плагина.", Instructions: []goyplugin.ServiceSetupStep{{Title: "Открыть своё приложение", URL: appURL}, {Title: "Скопируйте Redirect URI", Value: a.redirectURI(origin)}}, Action: "configure", RequireReady: false},
 		{ID: "authorize", Title: "Подключите Spotify", Text: "Войдите в аккаунт Premium и подтвердите разрешения. В Dev Mode аккаунт должен быть владельцем приложения или находиться в его Users Management.", Action: "connect"},
 		{ID: "player", Title: "Привяжите проигрыватель", Text: "Этот шаг связывает саму колонку с вашим Spotify. Подойдёт приложение Spotify на телефоне или Mac в домашней сети. После привязки можно управлять с обоих устройств, из панели и голосом.", Action: "activate", Button: a.pairButton(), Instructions: []goyplugin.ServiceSetupStep{{Title: "Имя колонки в Spotify", Value: a.deviceName()}, {Title: "Выберите устройство", Text: "Нажмите «Начать привязку», откройте Spotify → Устройства и выберите указанную колонку. Вернитесь в мастер и нажмите «Проверить привязку». На привязку даётся 5 минут."}}},
 		{ID: "check", Title: "Проверим подключение", Text: "Проверим разрешение аккаунта, доступ к Spotify API и регистрацию плеера этой колонки. Музыка сама не включится.", Action: "check"},
@@ -149,9 +149,18 @@ func (a *app) status(origins ...string) goyplugin.ServiceStatus {
 	}
 	return s
 }
-func (a *app) service(ctx context.Context, in goyplugin.ServiceRequest) (any, error) {
+func (a *app) service(ctx context.Context, in goyplugin.ServiceRequest) (result any, serviceErr error) {
+	if in.Action == "configure" || in.Action == "disconnect" {
+		a.cancelOperation()
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	defer func() {
+		if status, ok := result.(goyplugin.ServiceStatus); ok {
+			status.Ready = status.Ready && status.Connected && a.binding().User != ""
+			result = status
+		}
+	}()
 	switch in.Action {
 	case "status":
 		return a.status(in.Origin), nil
@@ -176,6 +185,17 @@ func (a *app) service(ctx context.Context, in goyplugin.ServiceRequest) (any, er
 	case "probe":
 		return a.probeConnection(ctx, in.Origin), nil
 	case "connect":
+		if a.pending.url != "" && time.Now().Before(a.pending.expires) {
+			if strings.TrimRight(in.Origin, "/") != a.pending.origin {
+				return nil, errors.New("Вход уже открыт в другой панели. Завершите его там или дождитесь истечения срока.")
+			}
+			status := a.status(in.Origin)
+			status.Manual = a.pub.ConnectionMode == "manual"
+			status.URL = a.pending.url
+			u, _ := url.Parse(a.pending.redirect)
+			status.CallbackOrigin = u.Scheme + "://" + u.Host
+			return status, nil
+		}
 		if s := a.status(in.Origin); !s.Ready {
 			return nil, errors.New(s.Message)
 		}
@@ -207,7 +227,8 @@ func (a *app) service(ctx context.Context, in goyplugin.ServiceRequest) (any, er
 		a.pending = pendingLogin{state: state, verifier: verifier, redirect: redirect, origin: origin, expires: time.Now().Add(10 * time.Minute)}
 		hash := sha256.Sum256([]byte(verifier))
 		q := url.Values{"client_id": {a.pub.ClientID}, "response_type": {"code"}, "redirect_uri": {redirect}, "state": {state}, "code_challenge_method": {"S256"}, "code_challenge": {base64.RawURLEncoding.EncodeToString(hash[:])}, "scope": {"streaming user-read-private user-read-playback-state user-modify-playback-state user-library-read user-library-modify playlist-read-private playlist-read-collaborative"}}
-		return goyplugin.ServiceStatus{Ready: true, URL: a.authorizeURL + "?" + q.Encode(), CallbackOrigin: u.Scheme + "://" + u.Host, Manual: a.pub.ConnectionMode == "manual"}, nil
+		a.pending.url = a.authorizeURL + "?" + q.Encode()
+		return goyplugin.ServiceStatus{Ready: true, URL: a.pending.url, CallbackOrigin: u.Scheme + "://" + u.Host, Manual: a.pub.ConnectionMode == "manual"}, nil
 	case "callback":
 		pending := a.pending
 		if in.CallbackURL != "" {

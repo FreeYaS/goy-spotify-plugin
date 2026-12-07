@@ -1,17 +1,13 @@
 {
   "id": "spotify",
   "name": "Spotify",
-  "version": "0.7.2",
-  "api": 1,
+  "version": "0.8.0",
+  "api": 2,
   "description": "Локальный Spotify Soloist, голосовой поиск и избранное",
   "exec": [
     "spotify"
   ],
   "run": "always",
-  "music_service": {
-    "player": "spotify",
-    "onboarding": true
-  },
   "settings": [
     {
       "key": "client_id",
@@ -79,5 +75,9 @@
       "default": true,
       "help": "После одиночного трека разрешать штатные рекомендации Spotify. Учитывает настройку автоподбора вашего аккаунта Spotify."
     }
-  ]
+  ],
+  "service": {
+    "player": "spotify",
+    "onboarding": true
+  }
 }

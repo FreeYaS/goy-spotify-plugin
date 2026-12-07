@@ -179,7 +179,7 @@ for line in sys.stdin:
 	if strings.Join(mutations, ",") != "PUT /v1/me/library,DELETE /v1/me/library" {
 		t.Fatal(mutations)
 	}
-	if err = a.command(ctx, goyplugin.MediaCommand{Player: "spotify", Action: "play", Query: trackURI}); err != nil {
+	if err = a.commandLocked(ctx, goyplugin.MediaCommand{Player: "spotify", Action: "play", Query: trackURI}); err != nil {
 		t.Fatal(err)
 	}
 	commands, err := os.ReadFile(filepath.Join(a.p.Dir, "commands.test"))
