@@ -206,7 +206,7 @@ func (a *app) syncPlayback(ctx context.Context) error {
 	} else if err := a.request(ctx, "GET", "/me/player", nil, &p); err != nil {
 		return err
 	}
-	state := goyplugin.MediaState{Player: "spotify", Name: "Spotify", State: goyplugin.MediaStopped, Can: capabilities}
+	state := goyplugin.MediaState{Player: "spotify", Name: "Spotify", State: goyplugin.MediaStopped, Can: capabilities, Error: a.last.Error}
 	if p.Device.Name == a.deviceName() && p.Item.URI != "" {
 		state.State = goyplugin.MediaPaused
 		if p.Playing {
