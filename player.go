@@ -223,7 +223,7 @@ func (a *app) syncPlayback(ctx context.Context) error {
 		if a.last.Track.URI == state.Track.URI {
 			state.Track.Liked = a.last.Track.Liked
 		}
-		if a.last.Track.URI != state.Track.URI {
+		if a.last.Track.URI != state.Track.URI || state.Track.Liked == nil {
 			var liked []bool
 			if err := a.request(ctx, "GET", "/me/library/contains?uris="+url.QueryEscape(state.Track.URI), nil, &liked); err == nil && len(liked) > 0 {
 				state.Track.Liked = &liked[0]

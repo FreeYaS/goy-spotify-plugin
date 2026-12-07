@@ -1,9 +1,9 @@
 {
   "id": "spotify",
   "name": "Spotify",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "api": 2,
-  "description": "Локальный Spotify Soloist, голосовой поиск и избранное",
+  "description": "Музыка, плейлисты и избранное — голосом и из панели",
   "exec": [
     "spotify"
   ],

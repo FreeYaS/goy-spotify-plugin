@@ -106,9 +106,8 @@ func (a *app) applySettingsLocked(values map[string]any) {
 	if engine, ok := values["player_engine"].(string); ok {
 		a.useSoloist = engine != "librespot (совместимость)"
 	}
-	if key, ok := values["soloist_api_key"].(string); ok {
-		a.soloistKey = strings.TrimSpace(key)
-	}
+	key, _ := values["soloist_api_key"].(string)
+	a.soloistKey = strings.TrimSpace(key)
 	a.apiURL = "https://api.spotify.com/v1"
 	if id, ok := values["client_id"].(string); ok {
 		id = strings.TrimSpace(id)
@@ -118,9 +117,8 @@ func (a *app) applySettingsLocked(values map[string]any) {
 		}
 		a.pub.ClientID = id
 	}
-	if secret, ok := values["client_secret"].(string); ok {
-		a.clientSecret = strings.TrimSpace(secret)
-	}
+	secret, _ := values["client_secret"].(string)
+	a.clientSecret = strings.TrimSpace(secret)
 	if redirect, ok := values["redirect_uri"].(string); ok {
 		a.pub.RedirectURI = strings.TrimSpace(redirect)
 	}

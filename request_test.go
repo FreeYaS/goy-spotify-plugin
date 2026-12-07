@@ -76,3 +76,32 @@ func TestConnectReusesPendingState(t *testing.T) {
 		t.Fatal("second browser replaced pending login", e)
 	}
 }
+
+func TestServiceReadyRequiresActualPlayer(t *testing.T) {
+	a := testApp(t)
+	testPlaybackBinding(t, a, "test-user")
+	result, err := a.service(context.Background(), goyplugin.ServiceRequest{Action: "status"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.(goyplugin.ServiceStatus).Ready {
+		t.Fatal("saved binding without player reported ready")
+	}
+	a.receiver = &receiver{}
+	result, err = a.service(context.Background(), goyplugin.ServiceRequest{Action: "status"})
+	if err != nil || !result.(goyplugin.ServiceStatus).Ready {
+		t.Fatal("configured player not ready", err)
+	}
+}
+func TestManualReturnForPhoneAndLocalCallback(t *testing.T) {
+	a := testApp(t)
+	if !a.manualLogin("http://192.168.3.19:8080", "http://127.0.0.1:18080/api/services/spotify/callback") {
+		t.Fatal("phone cannot receive loopback callback")
+	}
+	if a.manualLogin("http://127.0.0.1:18080", "http://127.0.0.1:18080/api/services/spotify/callback") {
+		t.Fatal("local panel callback should return automatically")
+	}
+	if a.manualLogin("http://192.168.3.19:8080", "https://bridge.example/callback") {
+		t.Fatal("hosted bridge should return automatically")
+	}
+}

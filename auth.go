@@ -158,6 +158,11 @@ func (a *app) service(ctx context.Context, in goyplugin.ServiceRequest) (result 
 	defer func() {
 		if status, ok := result.(goyplugin.ServiceStatus); ok {
 			status.Ready = status.Ready && status.Connected && a.binding().User != ""
+			if a.useSoloist {
+				status.Ready = status.Ready && a.soloistInstalled() && a.soloist != nil && a.soloist.events.ownerOK.Load()
+			} else {
+				status.Ready = status.Ready && a.receiver != nil
+			}
 			result = status
 		}
 	}()
@@ -190,7 +195,7 @@ func (a *app) service(ctx context.Context, in goyplugin.ServiceRequest) (result 
 				return nil, errors.New("Вход уже открыт в другой панели. Завершите его там или дождитесь истечения срока.")
 			}
 			status := a.status(in.Origin)
-			status.Manual = a.pub.ConnectionMode == "manual"
+			status.Manual = a.manualLogin(in.Origin, a.pending.redirect)
 			status.URL = a.pending.url
 			u, _ := url.Parse(a.pending.redirect)
 			status.CallbackOrigin = u.Scheme + "://" + u.Host
@@ -228,7 +233,7 @@ func (a *app) service(ctx context.Context, in goyplugin.ServiceRequest) (result 
 		hash := sha256.Sum256([]byte(verifier))
 		q := url.Values{"client_id": {a.pub.ClientID}, "response_type": {"code"}, "redirect_uri": {redirect}, "state": {state}, "code_challenge_method": {"S256"}, "code_challenge": {base64.RawURLEncoding.EncodeToString(hash[:])}, "scope": {"streaming user-read-private user-read-playback-state user-modify-playback-state user-library-read user-library-modify playlist-read-private playlist-read-collaborative"}}
 		a.pending.url = a.authorizeURL + "?" + q.Encode()
-		return goyplugin.ServiceStatus{Ready: true, URL: a.pending.url, CallbackOrigin: u.Scheme + "://" + u.Host, Manual: a.pub.ConnectionMode == "manual"}, nil
+		return goyplugin.ServiceStatus{Ready: true, URL: a.pending.url, CallbackOrigin: u.Scheme + "://" + u.Host, Manual: a.manualLogin(origin, redirect)}, nil
 	case "callback":
 		pending := a.pending
 		if in.CallbackURL != "" {
@@ -355,4 +360,16 @@ func (a *app) access(ctx context.Context) (string, error) {
 func validPanelOrigin(raw string) bool {
 	u, err := url.Parse(raw)
 	return err == nil && u.Host != "" && u.User == nil && u.RawQuery == "" && u.Fragment == "" && u.Path == "" && (u.Scheme == "http" || u.Scheme == "https")
+}
+
+func (a *app) manualLogin(origin, redirect string) bool {
+	if a.pub.ConnectionMode == "manual" {
+		return true
+	}
+	u, e := url.Parse(redirect)
+	if e != nil {
+		return false
+	}
+	local := u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"
+	return local && strings.TrimRight(origin, "/") != u.Scheme+"://"+u.Host
 }

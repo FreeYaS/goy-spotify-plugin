@@ -1,13 +1,13 @@
 {
   "id": "spotify",
   "name": "Spotify",
-  "description": "Локальный Spotify Soloist, голосовой поиск и избранное",
-  "version": "0.8.0",
+  "description": "Музыка, плейлисты и избранное — голосом и из панели",
+  "version": "0.8.1",
   "api": 2,
   "os": "linux",
   "arch": "arm64",
-  "url": "https://github.com/FreeYaS/goy-spotify-plugin/releases/download/v0.8.0/goy-spotify-plugin-0.8.0-linux-arm64.tar.gz",
-  "sha256": "514cf33f2ec7cfe1aa95c5ec97bec9d9c9be2cc60346ff6e5027be7e1ac7bea7",
-  "size": 11254665,
+  "url": "https://github.com/FreeYaS/goy-spotify-plugin/releases/download/v0.8.1/goy-spotify-plugin-0.8.1-linux-arm64.tar.gz",
+  "sha256": "5bd26412344a61e55630996831d95e038739250427bc08f684a63e71434e62e0",
+  "size": 11255268,
   "player": "spotify"
 }
