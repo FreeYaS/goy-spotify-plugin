@@ -272,6 +272,7 @@ func (a *app) service(ctx context.Context, in goyplugin.ServiceRequest) (result 
 		}
 		a.stopReceiver()
 		a.token = t
+		a.clearCatalogContext()
 		a.pairUntil = time.Time{}
 		a.pairUser = ""
 		if err = a.clearBinding(); err != nil {
@@ -290,6 +291,7 @@ func (a *app) service(ctx context.Context, in goyplugin.ServiceRequest) (result 
 		a.stopReceiver()
 		_ = os.RemoveAll(a.soloistData())
 		a.token = token{}
+		a.clearCatalogContext()
 		a.pairUntil = time.Time{}
 		a.pairUser = ""
 		if err := a.clearBinding(); err != nil {

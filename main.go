@@ -26,6 +26,11 @@ type publisher struct {
 }
 
 type app struct {
+	queryMemory                    musicQueryMemory   // guarded by mu
+	queryHistory                   []musicQueryMemory // bounded recent musical entities, guarded by mu
+	heardMu                        sync.Mutex
+	heardText                      string
+	heardAt                        time.Time
 	catalogCache                   map[string]catalogSpelling // guarded by mu
 	searchHints                    func(context.Context, string) ([]string, error)
 	operationWG                    sync.WaitGroup
@@ -75,6 +80,7 @@ func main() {
 	p := goyplugin.New()
 	a := newApp(p, ctx)
 	a.searchHints = a.modelSearchHints
+	a.registerMusicSearch()
 	p.Player("spotify", a.command)
 	p.OnService = a.service
 	p.OnSettings = func(p *goyplugin.Plugin) { a.applySettings(p.CurrentSettings()) }

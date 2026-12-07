@@ -21,100 +21,73 @@ func (a *app) resolveTrack(ctx context.Context, proposal, source string) (any, e
 }
 
 func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artistOnly bool) (any, error) {
+	chosen, err := a.findCatalog(ctx, proposal, source, artistOnly)
+	if err != nil {
+		return nil, err
+	}
+	body, err := playURI(chosen.Item.URI)
+	if err == nil && chosen.Kind == "artist" {
+		body.(map[string]any)["expected_artist"] = chosen.Item.Name
+	}
+	return body, err
+}
+
+type catalogChoice struct {
+	Item               item
+	Kind, Query, Route string
+	Score              float64
+	Web                bool
+}
+type catalogSpelling struct {
+	Query string
+	At    time.Time
+}
+type musicQueryMemory struct {
+	Query  string
+	Choice catalogChoice
+	At     time.Time
+}
+
+// findCatalog is shared by read-only discovery and playback. All playable web
+// alternatives remain eligible: scores order candidates, never reject a pair.
+// Calls are serialized by app.mu; no dialog history or model-invented artist.
+func (a *app) findCatalog(ctx context.Context, proposal, source string, artistOnly bool) (catalogChoice, error) {
 	raw := strings.TrimSpace(source)
 	if raw == "" {
 		raw = proposal
 	}
 	if len([]rune(raw)) > 400 {
-		return nil, errors.New("слишком длинный музыкальный запрос")
+		return catalogChoice{}, errors.New("слишком длинный музыкальный запрос")
 	}
 	title, artist := trackRequest(raw)
 	if title == "" {
-		return nil, errTrackUnclear
+		return catalogChoice{}, errTrackUnclear
 	}
 	full := strings.TrimSpace(title + " " + artist)
-	queries := []string{full}
-	if containsCyrillic(full) {
-		queries = append(queries, romanizeQuery(full))
-	}
-	if artist == "" {
-		if alternative := withoutTypeWords(title); alternative != title {
-			queries = append(queries, alternative)
-		}
-	}
-	words := strings.Fields(title)
-	// Bounded discovery: a garbled artist must not hide a clear song title.
-	if artist != "" {
-		queries = append(queries, title)
-	} else {
-		for n := 1; n <= 2 && n < len(words); n++ {
-			queries = append(queries, strings.Join(words[:n], " "))
-		}
-	}
-	// Three ordinary Spotify queries at most; reserve two for web spelling hints.
-	unique := []string{}
-	initialSeen := map[string]bool{}
-	for _, q := range queries {
-		if q != "" && !initialSeen[q] && len(unique) < 3 {
-			unique = append(unique, q)
-			initialSeen[q] = true
-		}
-	}
-	queries = unique
-	seenQueries, seenTracks := map[string]bool{}, map[string]bool{}
-	resolvedQueries := map[string]bool{}
-	resolvedSeen := map[string]bool{}
-	requestCount := 0
-	candidates := []item{}
 	allowArtist := artistOnly || (artist == "" && !explicitTrackRequest(raw))
-	// This cache belongs to the serialized account operation. Store only web
-	// spellings that Spotify actually resolved, never guessed URIs or failures.
-	cacheKey := fmt.Sprintf("%t:%t:%s", artistOnly, allowArtist, full)
-	if cached, ok := a.catalogCache[cacheKey]; ok && time.Since(cached.At) < 15*time.Minute {
-		queries = append([]string{cached.Query}, queries...)
-		resolvedQueries[cached.Query] = true
+	previous := a.clarification(full)
+	if artist != "" || artistOnly && previous.Choice.Kind != "artist" || !allowArtist && previous.Choice.Kind == "artist" {
+		previous = musicQueryMemory{}
 	}
-	var fallback item
-	fallbackKind := ""
-	selectItem := func(chosen item, kind, route string) (any, error) {
-		a.p.Log.Printf("spotify search selected %s: %s; uri=%s; search=%s; queries=%d", kind, trackDescription(chosen), chosen.URI, route, requestCount)
-		body, err := playURI(chosen.URI)
-		if err == nil && kind == "artist" {
-			body.(map[string]any)["expected_artist"] = chosen.Name
-		}
-		return body, err
-	}
-	remember := func(query string) {
-		if a.catalogCache == nil || len(a.catalogCache) >= 32 {
-			a.catalogCache = make(map[string]catalogSpelling)
-		}
-		a.catalogCache[cacheKey] = catalogSpelling{Query: query, At: time.Now()}
-	}
-	hintsRequested := false
-	focusedRequested := false
+	cacheKey := fmt.Sprintf("%t:%t:%s:%s", artistOnly, allowArtist, full, previous.Query)
+	pool := []catalogChoice{}
+	seen := map[string]int{}
+	count := 0
 	evidence := []string{}
-	for i := 0; i < len(queries); i++ {
+	search := func(query, route string, web bool) error {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
-		query := queries[i]
-		if requestCount >= 5 {
-			break
+		if count >= 5 || query == "" {
+			return nil
 		}
-		if seenQueries[query] && (!resolvedQueries[query] || resolvedSeen[query]) {
-			continue
-		}
-		seenQueries[query] = true
-		if resolvedQueries[query] {
-			resolvedSeen[query] = true
-		}
-		requestCount++
+		count++
 		searchType := "track"
 		if allowArtist {
 			searchType = "track,artist"
-			if artistOnly {
-				searchType = "artist"
-			}
+		}
+		if artistOnly {
+			searchType = "artist"
 		}
 		q := url.Values{"q": {query}, "type": {searchType}, "limit": {"10"}}
 		var results struct {
@@ -126,113 +99,171 @@ func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artis
 			} `json:"tracks"`
 		}
 		if err := a.request(ctx, "GET", "/search?"+q.Encode(), nil, &results); err != nil {
-			return nil, err
+			return err
 		}
-		if !resolvedQueries[query] {
-			for j, c := range results.Tracks.Items {
-				if j >= 3 || len(evidence) >= 9 {
+		add := func(c item, kind string) {
+			if !strings.HasPrefix(c.URI, "spotify:"+kind+":") {
+				return
+			}
+			if _, err := playURI(c.URI); err != nil {
+				return
+			}
+			if !web && kind == "artist" {
+				if _, ok := chooseArtist(title, []item{c}); !ok {
+					return
+				}
+			}
+			if web && kind == "artist" && !artistOnly {
+				if _, ok := chooseArtist(query, []item{c}); !ok {
+					return
+				}
+			}
+			entry := catalogChoice{Item: c, Kind: kind, Query: query, Route: route, Web: web}
+			if old, ok := seen[c.URI]; ok {
+				if web && !pool[old].Web {
+					pool[old] = entry
+				}
+				return
+			}
+			seen[c.URI] = len(pool)
+			pool = append(pool, entry)
+		}
+		if allowArtist {
+			for _, c := range results.Artists.Items {
+				add(c, "artist")
+			}
+		}
+		if !artistOnly {
+			for _, c := range results.Tracks.Items {
+				add(c, "track")
+			}
+		}
+		return nil
+	}
+	finish := func(chosen catalogChoice, margin float64) (catalogChoice, error) {
+		if ctx.Err() != nil {
+			return catalogChoice{}, ctx.Err()
+		}
+		a.p.Log.Printf("spotify search selected %s: %s; uri=%s; search=%s; queries=%d; score=%.3f; margin=%.3f", chosen.Kind, trackDescription(chosen.Item), chosen.Item.URI, chosen.Route, count, chosen.Score, margin)
+		// Do not turn an ambiguous first guess into a self-reinforcing cache hit.
+		if margin >= .10 && cacheableCatalog(full, chosen.Item) || completeTrackMatch(title, artist, chosen.Item) {
+			if a.catalogCache == nil || len(a.catalogCache) >= 32 {
+				a.catalogCache = map[string]catalogSpelling{}
+			}
+			a.catalogCache[cacheKey] = catalogSpelling{Query: chosen.Query, At: time.Now()}
+		}
+		a.queryMemory = musicQueryMemory{Query: full, Choice: chosen, At: time.Now()}
+		recent := []musicQueryMemory{}
+		for _, p := range a.queryHistory {
+			if p.Choice.Item.URI != chosen.Item.URI && time.Since(p.At) < 2*time.Minute {
+				recent = append(recent, p)
+			}
+		}
+		recent = append(recent, a.queryMemory)
+		if len(recent) > 4 {
+			recent = recent[len(recent)-4:]
+		}
+		a.queryHistory = recent
+		return chosen, nil
+	}
+	if cached, ok := a.catalogCache[cacheKey]; ok && time.Since(cached.At) < 15*time.Minute {
+		if err := search(cached.Query, "cache", true); err != nil {
+			return catalogChoice{}, err
+		}
+		if chosen, margin, ok := rankCatalog(title, artist, pool, previous); ok {
+			return finish(chosen, margin)
+		}
+	}
+	if err := search(full, "spotify", false); err != nil {
+		return catalogChoice{}, err
+	}
+	if chosen, margin, ok := rankCatalog(title, artist, pool, previous); ok && previous.Query == "" {
+		if chosen.Kind == "track" && completeTrackMatch(title, artist, chosen.Item) || chosen.Kind == "artist" && nameScore(title, chosen.Item.Name) >= .85 {
+			return finish(chosen, margin)
+		}
+	}
+	// A short clarification can reuse the previous real catalog entity without
+	// carrying artists across independent requests. It is a bonus, not a filter.
+	if previous.Query != "" {
+		if _, ok := seen[previous.Choice.Item.URI]; !ok {
+			seen[previous.Choice.Item.URI] = len(pool)
+			pool = append(pool, previous.Choice)
+		}
+	}
+	words := strings.Fields(title)
+	focus := ""
+	if artist != "" {
+		focus = title
+	} else if len(words) >= 3 {
+		focus = words[len(words)-1]
+	} else if containsCyrillic(full) {
+		if _, _, ok := rankCatalog(title, artist, pool, previous); !ok {
+			focus = romanizeQuery(full)
+		}
+	}
+	if focus != "" && focus != full {
+		if err := search(focus, "spotify", false); err != nil {
+			return catalogChoice{}, err
+		}
+	}
+	if chosen, margin, ok := rankCatalog(title, artist, pool, previous); ok && previous.Query == "" {
+		if chosen.Kind == "track" && completeTrackMatch(title, artist, chosen.Item) || chosen.Kind == "artist" && nameScore(title, chosen.Item.Name) >= .85 {
+			return finish(chosen, margin)
+		}
+	}
+	// Keep the shortlist relevant but diverse; include more than the first hit.
+	ranked := rankedCatalog(title, artist, pool, previous)
+	for i, c := range ranked {
+		if i >= 6 {
+			break
+		}
+		evidence = append(evidence, trackDescription(c.Item))
+	}
+	if a.searchHints != nil {
+		hintCtx := context.WithValue(ctx, catalogEvidenceKey{}, evidence)
+		if previous.Query != "" {
+			hintCtx = context.WithValue(hintCtx, musicClarificationKey{}, previous.Query+" → "+trackDescription(previous.Choice.Item))
+		}
+		start := time.Now()
+		hints, err := a.searchHints(hintCtx, raw)
+		a.p.Log.Printf("spotify discovery: seconds=%.2f; hints=%d; candidates=%d; failed=%t", time.Since(start).Seconds(), len(hints), len(pool), err != nil)
+		if err == nil {
+			for i, hint := range hints {
+				if i >= 2 {
 					break
 				}
-				evidence = append(evidence, trackDescription(c))
-			}
-		}
-		route := "spotify"
-		if resolvedQueries[query] {
-			route = "web-fallback"
-		}
-		selectionTitle := title
-		if resolvedQueries[query] {
-			selectionTitle = query
-		}
-		var selectedArtist item
-		artistFound := false
-		if artistOnly && resolvedQueries[query] {
-			selectedArtist, artistFound = firstCatalogItem(results.Artists.Items, "artist")
-		} else if allowArtist {
-			selectedArtist, artistFound = chooseArtist(selectionTitle, results.Artists.Items)
-		}
-		if artistFound {
-			if resolvedQueries[query] || nameScore(title, selectedArtist.Name) >= .85 || a.searchHints == nil {
-				if resolvedQueries[query] {
-					remember(query)
-				}
-				return selectItem(selectedArtist, "artist", route)
-			}
-			fallback, fallbackKind = selectedArtist, "artist"
-		}
-		for _, candidate := range results.Tracks.Items {
-			if !seenTracks[candidate.URI] && strings.HasPrefix(candidate.URI, "spotify:track:") {
-				candidates = append(candidates, candidate)
-				seenTracks[candidate.URI] = true
-			}
-		}
-		selectedTrack, trackFound := item{}, false
-		if resolvedQueries[query] {
-			selectedTrack, trackFound = firstCatalogItem(results.Tracks.Items, "track")
-		} else {
-			selectedTrack, trackFound = chooseTrack(title, artist, candidates)
-		}
-		if chosen, ok := selectedTrack, trackFound; ok && !artistOnly {
-			if resolvedQueries[query] || completeTrackMatch(title, artist, chosen) || a.searchHints == nil {
-				if resolvedQueries[query] {
-					remember(query)
-				}
-				return selectItem(chosen, "track", route)
-			}
-			if fallbackKind == "" {
-				fallback, fallbackKind = chosen, "track"
-			}
-		}
-		// The web result resolves spelling/word order. Spotify remains the
-		// source of playable URIs; do not reapply ASR similarity to this query.
-		if (fallbackKind != "" || i == len(queries)-1) && !hintsRequested && a.searchHints != nil {
-			// With a damaged leading artist, the final word may be the intact
-			// title. Gather one focused catalog shortlist before asking web.
-			if !focusedRequested && artist == "" && len(words) >= 3 && !artistOnly {
-				focusedRequested = true
-				focus := words[len(words)-1]
-				if !seenQueries[focus] {
-					tail := append([]string{focus}, queries[i+1:]...)
-					queries = append(queries[:i+1:i+1], tail...)
+				hint = strings.TrimSpace(hint)
+				if hint == "" || len([]rune(hint)) > 100 {
 					continue
 				}
-			}
-			hintsRequested = true
-			start := time.Now()
-			hints, err := a.searchHints(context.WithValue(ctx, catalogEvidenceKey{}, evidence), raw)
-			a.p.Log.Printf("spotify discovery: seconds=%.2f; hints=%d; fallback=%t; failed=%t", time.Since(start).Seconds(), len(hints), fallbackKind != "", err != nil)
-			if err == nil {
-				insert := []string{}
-				for _, hint := range hints {
-					if len(insert) >= 2 {
-						break
+				a.p.Log.Printf("spotify discovery query: %q", hint)
+				if err := search(hint, "web-ranked", true); err != nil {
+					if ctx.Err() != nil {
+						return catalogChoice{}, ctx.Err()
 					}
-					hint = strings.TrimSpace(hint)
-					if hint != "" && !resolvedQueries[hint] && len([]rune(hint)) <= 100 {
-						a.p.Log.Printf("spotify discovery query: %q", hint)
-						insert = append(insert, hint)
-						resolvedQueries[hint] = true
-					}
+					break
 				}
-				// Resolve evidence before broadening/shortening the original query.
-				tail := append(insert, queries[i+1:]...)
-				queries = append(queries[:i+1:i+1], tail...)
 			}
 		}
 	}
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return catalogChoice{}, ctx.Err()
 	}
-	if fallbackKind != "" {
-		return selectItem(fallback, fallbackKind, "spotify-fallback")
+	if chosen, margin, ok := rankCatalog(title, artist, pool, previous); ok {
+		return finish(chosen, margin)
 	}
-	a.p.Log.Printf("spotify search unresolved: request=%q; candidates=%d", raw, len(candidates))
-	return nil, errTrackUnclear
-}
-
-type catalogSpelling struct {
-	Query string
-	At    time.Time
+	// The cheap final native variant remains available if web had no answer.
+	if len(words) > 1 && count < 5 {
+		if err := search(words[0], "spotify-fallback", false); err != nil {
+			return catalogChoice{}, err
+		}
+		if chosen, margin, ok := rankCatalog(title, artist, pool, previous); ok {
+			return finish(chosen, margin)
+		}
+	}
+	a.queryMemory = musicQueryMemory{Query: full, At: time.Now()}
+	a.p.Log.Printf("spotify search unresolved: request=%q; candidates=%d", raw, len(pool))
+	return catalogChoice{}, errTrackUnclear
 }
 
 // Confidence routes uncertain results to web; it never rejects a playable
@@ -271,29 +302,66 @@ func explicitTrackRequest(raw string) bool {
 	return false
 }
 
+// Strip grammatical scaffolding at phrase boundaries. Quoted musical names
+// are data and retain words such as "Песня" or "Ты знаешь" verbatim.
 func trackRequest(raw string) (string, string) {
+	quoted := false
+	for _, pair := range [][2]string{{"«", "»"}, {"\"", "\""}, {"“", "”"}} {
+		if i := strings.Index(raw, pair[0]); i >= 0 {
+			if j := strings.Index(raw[i+len(pair[0]):], pair[1]); j >= 0 {
+				prefix, _ := trackRequest(raw[:i])
+				if typeWord(prefix) || prefix == "алиса" || prefix == "пожалуйста" || prefix == "включи" || prefix == "поставь" || prefix == "включите" || prefix == "включить" || prefix == "поставить" {
+					prefix = ""
+				}
+				end := i + len(pair[0]) + j
+				suffix := strings.Trim(strings.TrimSpace(raw[end+len(pair[1]):]), ".,!?")
+				if suffix == "пожалуйста" {
+					suffix = ""
+				}
+				raw = strings.TrimSpace(prefix + " " + raw[i+len(pair[0]):end] + " " + suffix)
+				quoted = true
+				break
+			}
+		}
+	}
 	words := strings.FieldsFunc(strings.ToLower(raw), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '\'' })
-	commands := map[string]bool{"включи": true, "включить": true, "включу": true, "включите": true, "поставь": true, "поставить": true}
-	polite := func(w string) bool { return w == "алиса" || w == "пожалуйста" }
-	for len(words) > 1 && polite(words[0]) {
-		words = words[1:]
-	}
-	command := len(words) > 1 && commands[words[0]]
-	if len(words) >= 3 && !command && words[1] != "группы" && words[1] != "исполнителя" && nameScore(words[0], "включи") >= .5 {
-		command = true
-	}
-	if command {
-		words = words[1:]
+	if !quoted {
+		polite := func(w string) bool {
+			return w == "алиса" || w == "пожалуйста" || w == "хорошо" || w == "скажи" || w == "слушай"
+		}
 		for len(words) > 1 && polite(words[0]) {
 			words = words[1:]
 		}
-		// Consume one grammatical type cue, never every occurrence in a title.
-		if len(words) > 1 && typeWord(words[0]) {
+		if len(words) > 2 && words[0] == "ты" && words[1] == "знаешь" && typeWord(words[2]) {
+			words = words[2:]
+		}
+		if len(words) > 1 && words[0] == "знаешь" && typeWord(words[1]) {
 			words = words[1:]
 		}
-	}
-	for len(words) > 1 && words[len(words)-1] == "пожалуйста" {
-		words = words[:len(words)-1]
+		commands := map[string]bool{"включи": true, "включить": true, "включу": true, "включите": true, "поставь": true, "поставить": true}
+		command := len(words) > 1 && commands[words[0]]
+		if len(words) >= 3 && !command && words[1] != "группы" && words[1] != "исполнителя" && nameScore(words[0], "включи") >= .5 {
+			command = true
+		}
+		if command {
+			words = words[1:]
+		}
+		for len(words) > 1 && polite(words[0]) {
+			words = words[1:]
+		}
+		consumedType := len(words) > 1 && typeWord(words[0])
+		if consumedType {
+			words = words[1:]
+		}
+		for len(words) > 1 && words[len(words)-1] == "пожалуйста" {
+			words = words[:len(words)-1]
+		}
+		if len(words) > 2 && strings.Contains(raw, "?") && words[len(words)-2] == "ты" && words[len(words)-1] == "знаешь" {
+			words = words[:len(words)-2]
+		}
+		if len(words) > 1 && !consumedType && typeWord(words[len(words)-1]) && words[len(words)-2] != "этот" && words[len(words)-2] != "эту" {
+			words = words[:len(words)-1]
+		}
 	}
 	for i, w := range words {
 		if i > 0 && (w == "группы" || w == "исполнителя" || w == "исполнительницы") {
