@@ -139,3 +139,17 @@ func TestSavedInactiveSoloistIsReadyWithoutTakingOverPhone(t *testing.T) {
 		t.Fatal("wrong native id accepted", err)
 	}
 }
+
+func TestGenericMusicRequestsKeepEmptySearchAndNamedSongsStaySpecific(t *testing.T) {
+	for _, source := range []string{"Включи музыку", "Алиса, просто включи музыку пожалуйста", "Поставь что-нибудь", "Включи какую-нибудь музыку"} {
+		c, e := normalizeRequest(goyplugin.MediaCommand{Action: "play", Source: source, Query: "model proposal", Kind: "track"}, "")
+		if e != nil || c.Query != "" || c.Kind != "" || c.Source != "" {
+			t.Fatal("generic request became a song search", source, c, e)
+		}
+	}
+	for _, source := range []string{"Включи песню Музыка", "Включи плейлист Музыка", "Включи Музыка группы Пример"} {
+		if genericMusicRequest(source) {
+			t.Fatal("named request treated as generic", source)
+		}
+	}
+}

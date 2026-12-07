@@ -4,6 +4,7 @@ import (
 	"errors"
 	"github.com/FreeYaS/goy-core/pkg/goyplugin"
 	"strings"
+	"unicode"
 )
 
 // Only the utterance or an explicit reference to the current artist can provide
@@ -13,6 +14,12 @@ func normalizeRequest(c goyplugin.MediaCommand, currentArtist string) (goyplugin
 		return c, nil
 	}
 	raw := strings.ToLower(strings.TrimSpace(c.Source))
+	if genericMusicRequest(raw) {
+		c.Kind = ""
+		c.Query = ""
+		c.Source = ""
+		return c, nil
+	}
 	for _, ref := range []string{"этого исполнителя", "этой группы", "его песню", "его песни", "её песню", "ее песню", "её песни", "ее песни"} {
 		if strings.Contains(raw, ref) {
 			if currentArtist == "" {
@@ -60,4 +67,24 @@ func normalizeRequest(c goyplugin.MediaCommand, currentArtist string) (goyplugin
 		c.Query = title
 	}
 	return c, nil
+}
+
+// Generic listening requests must not become a catalogue search for "музыку".
+// A type cue such as "песню" keeps a similarly named song an explicit search.
+func genericMusicRequest(raw string) bool {
+	words := strings.FieldsFunc(strings.ToLower(raw), func(r rune) bool { return !unicode.IsLetter(r) })
+	allowed := map[string]bool{"алиса": true, "включи": true, "включить": true, "включите": true, "поставь": true, "поставить": true, "пожалуйста": true, "просто": true, "мне": true, "давай": true, "музыку": true, "музыка": true, "музыки": true, "любую": true, "какую": true, "нибудь": true, "что": true, "чтонибудь": true, "какуюнибудь": true}
+	music, anything := false, false
+	for _, word := range words {
+		if !allowed[word] {
+			return false
+		}
+		if strings.HasPrefix(word, "музык") {
+			music = true
+		}
+		if word == "нибудь" || word == "чтонибудь" || word == "какуюнибудь" {
+			anything = true
+		}
+	}
+	return music || anything
 }

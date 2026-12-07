@@ -268,7 +268,7 @@ func (a *app) command(ctx context.Context, c goyplugin.MediaCommand) error {
 		if err := operation.Err(); err != nil {
 			return err
 		}
-		if c.Action == "play" {
+		if c.Action == "play" || c.Action == "resume" {
 			a.reportOperation(operation, true, "")
 		}
 		err := a.commandLocked(operation, c)
@@ -294,7 +294,7 @@ func (a *app) command(ctx context.Context, c goyplugin.MediaCommand) error {
 		}
 		return err
 	}
-	if c.Action == "play" {
+	if c.Action == "play" || c.Action == "resume" {
 		a.operationWG.Add(1)
 		go func() { defer a.operationWG.Done(); _ = execute() }()
 		return nil
@@ -314,6 +314,9 @@ func (a *app) reportOperation(ctx context.Context, pending bool, message string)
 	}
 }
 func (a *app) commandLocked(ctx context.Context, c goyplugin.MediaCommand) error {
+	if c.Action == "resume" && a.last.Track.URI == "" {
+		c.Action = "play"
+	}
 	var normalizeErr error
 	c, normalizeErr = normalizeRequest(c, a.last.Track.Artist)
 	if normalizeErr != nil {
