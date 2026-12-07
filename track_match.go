@@ -106,6 +106,7 @@ func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artis
 					}
 					hint = strings.TrimSpace(hint)
 					if hint != "" && !seenQueries[hint] && len([]rune(hint)) <= 100 && !strings.Contains(hint, ":") && nameScore(title+" "+artist, hint) >= .55 {
+						a.p.Log.Printf("spotify discovery query: %q", hint)
 						queries = append(queries, hint)
 					}
 				}

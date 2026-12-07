@@ -31,6 +31,11 @@ func TestDiscoveryUsesSearchEvidenceWithoutHistory(t *testing.T) {
 		calls = append(calls, in.Point)
 		switch in.Point {
 		case "web.search":
+			var req map[string]string
+			_ = json.Unmarshal(in.Input, &req)
+			if strings.Contains(req["query"], "Включи") || !strings.Contains(req["query"], "«кристал кваер»") {
+				t.Error("command scaffolding leaked into entity search")
+			}
 			return map[string]string{"text": "Найдено: Crystal Choir — музыкальная группа."}, nil
 		case "llm.chat":
 			var req struct {

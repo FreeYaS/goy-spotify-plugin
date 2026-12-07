@@ -14,7 +14,13 @@ func (a *app) modelSearchHints(ctx context.Context, source string) ([]string, er
 	var found struct {
 		Text string `json:"text"`
 	}
-	err := a.p.Call(searchCtx, "web.search", map[string]string{"query": "Музыкальный запрос распознан голосом: «" + source + "». Найди оригинальное название песни или исполнителя по фонетическому сходству всех слов; возможно иностранное имя записано русскими словами. Дай точное написание для поиска в Spotify. Если подтверждённого совпадения нет, так и скажи."}, &found)
+	name, artist := trackRequest(source)
+	category := "музыкальная группа исполнитель"
+	if explicitTrackRequest(source) {
+		category = "песня трек"
+	}
+	query := "«" + strings.TrimSpace(name+" "+artist) + "» " + category + " Spotify. Вероятно название распознано голосом с ошибкой. Найди оригинальное название по фонетическому сходству, без выдуманных совпадений."
+	err := a.p.Call(searchCtx, "web.search", map[string]string{"query": query}, &found)
 	stop()
 	if err != nil {
 		return nil, err

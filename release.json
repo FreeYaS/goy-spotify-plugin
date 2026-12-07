@@ -2,12 +2,12 @@
   "id": "spotify",
   "name": "Spotify",
   "description": "Музыка, плейлисты и избранное — голосом и из панели",
-  "version": "0.8.6",
+  "version": "0.8.7",
   "api": 2,
   "os": "linux",
   "arch": "arm64",
-  "url": "https://github.com/FreeYaS/goy-spotify-plugin/releases/download/v0.8.6/goy-spotify-plugin-0.8.6-linux-arm64.tar.gz",
-  "sha256": "6783a4f43a71260263c86bac1dbf5f4f5b0ff31fa3d3b06c3f05124f2ee3c030",
-  "size": 11260931,
+  "url": "https://github.com/FreeYaS/goy-spotify-plugin/releases/download/v0.8.7/goy-spotify-plugin-0.8.7-linux-arm64.tar.gz",
+  "sha256": "f5392ba88a8b5af4d38f02f0b1899bb65dbe88a5e729c9fbaa18a24a94c9aebc",
+  "size": 11260996,
   "player": "spotify"
 }
