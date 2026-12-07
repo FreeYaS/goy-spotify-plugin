@@ -492,6 +492,9 @@ func (a *app) resolve(ctx context.Context, query, kind string) (any, error) {
 	if kind == "track" {
 		return a.resolveTrack(ctx, query, "")
 	}
+	if kind == "artist" {
+		return a.resolveCatalog(ctx, query, "", true)
+	}
 	if kind == "genre" {
 		genres := map[string]string{"рок": "rock", "джаз": "jazz", "поп": "pop", "классика": "classical", "электроника": "electronic", "хип-хоп": "hip-hop", "рэп": "hip-hop", "блюз": "blues", "метал": "metal", "техно": "techno", "инди": "indie"}
 		if g := genres[strings.ToLower(query)]; g != "" {

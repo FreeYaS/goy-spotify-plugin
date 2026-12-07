@@ -26,6 +26,7 @@ type publisher struct {
 }
 
 type app struct {
+	searchHints                    func(context.Context, string) ([]string, error)
 	operationWG                    sync.WaitGroup
 	operationMu                    sync.Mutex
 	operationCancel                context.CancelFunc
@@ -72,6 +73,7 @@ func main() {
 	defer stop()
 	p := goyplugin.New()
 	a := newApp(p, ctx)
+	a.searchHints = a.modelSearchHints
 	p.Player("spotify", a.command)
 	p.OnService = a.service
 	p.OnSettings = func(p *goyplugin.Plugin) { a.applySettings(p.CurrentSettings()) }

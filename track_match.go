@@ -11,11 +11,15 @@ import (
 	"unicode"
 )
 
-var errTrackUnclear = errors.New("Не удалось уверенно сопоставить название и исполнителя. Уточните название песни и группу; музыка не изменена.")
+var errTrackUnclear = errors.New("Не удалось уверенно найти музыку. Уточните название песни или исполнителя; музыка не изменена.")
 
 // Search candidates come from Spotify; only the original request is evidence
 // for choosing them. In particular, a model-proposed artist is never evidence.
 func (a *app) resolveTrack(ctx context.Context, proposal, source string) (any, error) {
+	return a.resolveCatalog(ctx, proposal, source, false)
+}
+
+func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artistOnly bool) (any, error) {
 	raw := strings.TrimSpace(source)
 	if raw == "" {
 		raw = proposal
@@ -44,16 +48,29 @@ func (a *app) resolveTrack(ctx context.Context, proposal, source string) (any, e
 	}
 	seenQueries, seenTracks := map[string]bool{}, map[string]bool{}
 	candidates := []item{}
-	for _, query := range queries {
-		if len(seenQueries) >= 3 {
+	allowArtist := artistOnly || (artist == "" && !explicitTrackRequest(raw))
+	hintsRequested := false
+	for i := 0; i < len(queries); i++ {
+		query := queries[i]
+		if len(seenQueries) >= 5 {
 			break
 		}
 		if seenQueries[query] {
 			continue
 		}
 		seenQueries[query] = true
-		q := url.Values{"q": {query}, "type": {"track"}, "limit": {"5"}}
+		searchType := "track"
+		if allowArtist {
+			searchType = "track,artist"
+			if artistOnly {
+				searchType = "artist"
+			}
+		}
+		q := url.Values{"q": {query}, "type": {searchType}, "limit": {"5"}}
 		var results struct {
+			Artists struct {
+				Items []item `json:"items"`
+			} `json:"artists"`
 			Tracks struct {
 				Items []item `json:"items"`
 			} `json:"tracks"`
@@ -61,15 +78,38 @@ func (a *app) resolveTrack(ctx context.Context, proposal, source string) (any, e
 		if err := a.request(ctx, "GET", "/search?"+q.Encode(), nil, &results); err != nil {
 			return nil, err
 		}
+		if allowArtist {
+			if chosen, ok := chooseArtist(title, results.Artists.Items); ok {
+				a.p.Log.Printf("spotify search selected artist: %s; uri=%s", chosen.Name, chosen.URI)
+				return playURI(chosen.URI)
+			}
+		}
 		for _, candidate := range results.Tracks.Items {
 			if !seenTracks[candidate.URI] && strings.HasPrefix(candidate.URI, "spotify:track:") {
 				candidates = append(candidates, candidate)
 				seenTracks[candidate.URI] = true
 			}
 		}
-		if chosen, ok := chooseTrack(title, artist, candidates); ok {
+		if chosen, ok := chooseTrack(title, artist, candidates); ok && !artistOnly {
 			a.p.Log.Printf("spotify search selected: %s; uri=%s", trackDescription(chosen), chosen.URI)
 			return playURI(chosen.URI)
+		}
+		// Discovery hints only extend the catalog query, never supply identity or
+		// an artist as evidence. Final selection still compares Spotify to raw speech.
+		if i == len(queries)-1 && !hintsRequested && a.searchHints != nil {
+			hintsRequested = true
+			hints, err := a.searchHints(ctx, raw)
+			if err == nil {
+				for _, hint := range hints {
+					if len(queries) >= 5 {
+						break
+					}
+					hint = strings.TrimSpace(hint)
+					if hint != "" && !seenQueries[hint] && len([]rune(hint)) <= 100 && !strings.Contains(hint, ":") && nameScore(title+" "+artist, hint) >= .55 {
+						queries = append(queries, hint)
+					}
+				}
+			}
 		}
 	}
 	a.p.Log.Printf("spotify search unresolved: request=%q; candidates=%d", raw, len(candidates))
@@ -132,7 +172,7 @@ func chooseTrack(title, artist string, candidates []item) (item, bool) {
 	// relevance order; other candidates still need phonetic disambiguation.
 	if artist == "" {
 		for _, candidate := range candidates {
-			if normalizeName(title) == normalizeName(baseTitle(candidate.Name)) {
+			if titleKey(title) == titleKey(baseTitle(candidate.Name)) {
 				return candidate, true
 			}
 		}
@@ -147,7 +187,7 @@ func chooseTrack(title, artist string, candidates []item) (item, bool) {
 		for _, a := range c.Artists {
 			names = append(names, normalizeName(a.Name))
 		}
-		ranked = append(ranked, scoredTrack{c, score, normalizeName(baseTitle(c.Name)) + "/" + strings.Join(names, "/")})
+		ranked = append(ranked, scoredTrack{c, score, titleKey(baseTitle(c.Name)) + "/" + strings.Join(names, "/")})
 	}
 	sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].score > ranked[j].score })
 	if len(ranked) == 0 {
@@ -167,7 +207,7 @@ func chooseTrack(title, artist string, candidates []item) (item, bool) {
 }
 func trackScore(title, artist string, c item) float64 {
 	scorePair := func(t, a string) float64 {
-		ts := nameScore(t, baseTitle(c.Name))
+		ts := titleScore(t, baseTitle(c.Name))
 		if ts < .86 {
 			return 0
 		}
@@ -349,4 +389,47 @@ func withoutTypeWords(title string) string {
 		words = words[:len(words)-1]
 	}
 	return strings.Join(words, " ")
+}
+
+// Articles often change in speech recognition. Keep all other title words,
+// including meaningful "in", "on", etc. This is not a song dictionary.
+func titleKey(s string) string {
+	words := strings.Fields(strings.ToLower(s))
+	if len(words) >= 3 {
+		kept := []string{}
+		for _, w := range words {
+			if w != "the" && w != "a" && w != "an" {
+				kept = append(kept, w)
+			}
+		}
+		if len(kept) >= 2 {
+			s = strings.Join(kept, " ")
+		}
+	}
+	return normalizeName(s)
+}
+func titleScore(a, b string) float64 {
+	return math.Max(nameScore(a, b), nameScore(titleKey(a), titleKey(b)))
+}
+func chooseArtist(raw string, candidates []item) (item, bool) {
+	best := item{}
+	score, second := 0.0, 0.0
+	for _, c := range candidates {
+		if !strings.HasPrefix(c.URI, "spotify:artist:") {
+			continue
+		}
+		s := nameScore(raw, c.Name)
+		if s > score {
+			if normalizeName(c.Name) != normalizeName(best.Name) {
+				second = score
+			}
+			best, score = c, s
+		} else if normalizeName(c.Name) != normalizeName(best.Name) {
+			second = math.Max(second, s)
+		}
+	}
+	if score == 1 {
+		return best, true
+	}
+	return best, score >= .73 && score-second >= .10 && len(normalizeName(raw)) >= 6
 }

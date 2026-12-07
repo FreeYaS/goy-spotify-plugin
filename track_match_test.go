@@ -103,3 +103,61 @@ func TestExplicitArtistReferenceUsesActualPlayerOnly(t *testing.T) {
 		t.Fatal("reference used invented artist")
 	}
 }
+
+func TestArticleVariationAndUnrelatedTitles(t *testing.T) {
+	for _, title := range []string{"Flower in the hurricane", "A Light in the Storm", "The River of a Dream"} {
+		alternatives := map[string]string{"Flower in the hurricane": "Flower In A Hurricane", "A Light in the Storm": "Light in a Storm", "The River of a Dream": "River of the Dream"}
+		c := song(alternatives[title], "Catalog Artist", "b")
+		if _, ok := chooseTrack(title, "", []item{c}); !ok {
+			t.Errorf("article variation rejected: %s", title)
+		}
+	}
+	if titleKey("Light in the Storm") == titleKey("Light on the Storm") {
+		t.Fatal("meaningful preposition discarded")
+	}
+}
+
+func TestDiscoveryIsGroundedAndCanFindArtist(t *testing.T) {
+	a := testApp(t)
+	hints := 0
+	a.searchHints = func(context.Context, string) ([]string, error) {
+		hints++
+		return []string{"VELIAL SQUAD", "SIDODGI DUBOSHIT"}, nil
+	}
+	queries := []string{}
+	a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		q := r.URL.Query().Get("q")
+		queries = append(queries, q)
+		if strings.Contains(q, "SIDODGI") {
+			t.Fatal("unheard artist used as hint")
+		}
+		artist := item{Name: "Unrelated Artist", URI: "spotify:artist:" + strings.Repeat("a", 22)}
+		if q == "VELIAL SQUAD" {
+			artist.Name = "VELIAL SQUAD"
+		}
+		b, _ := json.Marshal(map[string]any{"artists": map[string]any{"items": []item{artist}}})
+		return response(200, string(b)), nil
+	})
+	out, err := a.resolveTrack(context.Background(), "Invented Artist", "Включи велил склад")
+	if err != nil {
+		t.Fatalf("phonetic catalog discovery failed: %v", err)
+	}
+	b, _ := json.Marshal(out)
+	if !strings.Contains(string(b), "spotify:artist:") || hints != 1 || len(queries) > 5 {
+		t.Fatal(string(b), hints, queries)
+	}
+}
+
+func TestExplicitSongCannotBecomeArtist(t *testing.T) {
+	a := testApp(t)
+	a.searchHints = func(context.Context, string) ([]string, error) { return []string{"Dream Theatre"}, nil }
+	a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Query().Get("type") != "track" {
+			t.Fatal("explicit track broadened to artist")
+		}
+		return response(200, `{"tracks":{"items":[]}}`), nil
+	})
+	if _, err := a.resolveTrack(context.Background(), "Dream Theatre", "Включи песню Dream Theatre"); err == nil {
+		t.Fatal("missing track accepted")
+	}
+}
