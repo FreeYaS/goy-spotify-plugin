@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"github.com/FreeYaS/goy-core/pkg/goyplugin"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -103,5 +106,36 @@ func TestManualReturnForPhoneAndLocalCallback(t *testing.T) {
 	}
 	if a.manualLogin("http://192.168.3.19:8080", "https://bridge.example/callback") {
 		t.Fatal("hosted bridge should return automatically")
+	}
+}
+
+func TestSavedInactiveSoloistIsReadyWithoutTakingOverPhone(t *testing.T) {
+	a := testApp(t)
+	a.useSoloist = true
+	if err := os.MkdirAll(a.soloistData(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(a.soloistRuntime(), "bin"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.soloistRuntime(), "bin", "soloist"), []byte("fixture"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(playbackBinding{User: "owner", Device: a.deviceName(), DeviceID: "saved-native"})
+	if err := os.WriteFile(a.bindingPath(), b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.soloist = &soloistReceiver{events: soloistEvents{loggedIn: true, deviceID: "saved-native", state: map[string]json.RawMessage{}}}
+	result, err := a.service(context.Background(), goyplugin.ServiceRequest{Action: "status"})
+	if err != nil || !result.(goyplugin.ServiceStatus).Ready {
+		t.Fatal("valid standby login not ready", err)
+	}
+	if a.soloist.events.ownerOK.Load() || a.soloist.events.active || a.outputAllowed.Load() {
+		t.Fatal("status activated a device or opened audio gate")
+	}
+	a.soloist.events.deviceID = "different-native"
+	result, err = a.service(context.Background(), goyplugin.ServiceRequest{Action: "status"})
+	if err != nil || result.(goyplugin.ServiceStatus).Ready {
+		t.Fatal("wrong native id accepted", err)
 	}
 }

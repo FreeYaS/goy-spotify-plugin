@@ -159,7 +159,12 @@ func (a *app) service(ctx context.Context, in goyplugin.ServiceRequest) (result 
 		if status, ok := result.(goyplugin.ServiceStatus); ok {
 			status.Ready = status.Ready && status.Connected && a.binding().User != ""
 			if a.useSoloist {
-				status.Ready = status.Ready && a.soloistInstalled() && a.soloist != nil && a.soloist.events.ownerOK.Load()
+				status.Ready = status.Ready && a.soloistInstalled() && a.soloist != nil
+				if status.Ready {
+					logged, _, native := a.soloist.events.snapshot()
+					bound := a.binding()
+					status.Ready = logged && bound.DeviceID != "" && native.Device.ID == bound.DeviceID
+				}
 			} else {
 				status.Ready = status.Ready && a.receiver != nil
 			}
