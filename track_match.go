@@ -81,7 +81,11 @@ func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artis
 		if allowArtist {
 			if chosen, ok := chooseArtist(title, results.Artists.Items); ok {
 				a.p.Log.Printf("spotify search selected artist: %s; uri=%s", chosen.Name, chosen.URI)
-				return playURI(chosen.URI)
+				body, err := playURI(chosen.URI)
+				if err == nil {
+					body.(map[string]any)["expected_artist"] = chosen.Name
+				}
+				return body, err
 			}
 		}
 		for _, candidate := range results.Tracks.Items {

@@ -11,11 +11,12 @@ import (
 )
 
 type nativeCommand struct {
-	ID         string   `json:"id"`
-	Action     string   `json:"action"`
-	URIs       []string `json:"uris,omitempty"`
-	ContextURI string   `json:"context_uri,omitempty"`
-	PositionMS int64    `json:"position_ms"`
+	ExpectedArtist string   `json:"expected_artist,omitempty"`
+	ID             string   `json:"id"`
+	Action         string   `json:"action"`
+	URIs           []string `json:"uris,omitempty"`
+	ContextURI     string   `json:"context_uri,omitempty"`
+	PositionMS     int64    `json:"position_ms"`
 }
 type nativeReply struct {
 	ID string `json:"id"`

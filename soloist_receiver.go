@@ -486,3 +486,49 @@ func (a *app) idempotentSoloistRequest(ctx context.Context, path string, body an
 		}
 	}
 }
+
+// A command ACK may precede the track_changed event. Do not clear Pending with
+// the previous song: the voice model must see metadata for the requested music.
+func (a *app) awaitSoloistPlayback(ctx context.Context, command nativeCommand, previous string) error {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	var checked time.Time
+	for {
+		logged, active, current := a.soloist.events.snapshot()
+		if logged && active && requestedPlayback(command, previous, current) {
+			return a.syncPlayback(ctx)
+		}
+		// Reopening the same playlist may keep its first track. Validate that
+		// context through the account instead of requiring a different URI.
+		if logged && active && current.Playing && command.ContextURI != "" && command.ExpectedArtist == "" && time.Since(checked) >= time.Second {
+			checked = time.Now()
+			var cloud playback
+			if err := a.request(ctx, "GET", "/me/player", nil, &cloud); err == nil && cloud.Device.ID == current.Device.ID && cloud.Context.URI == command.ContextURI {
+				return a.syncPlayback(ctx)
+			}
+		}
+		if !waitSoloist(ctx, 50*time.Millisecond) {
+			return errors.New("Spotify принял команду, но пока не подтвердил запуск выбранной музыки. Повторите через несколько секунд.")
+		}
+	}
+}
+func requestedPlayback(command nativeCommand, previous string, current playback) bool {
+	if !current.Playing || current.Item.URI == "" {
+		return false
+	}
+	if len(command.URIs) > 0 {
+		return current.Item.URI == command.URIs[0]
+	}
+	if command.ExpectedArtist != "" {
+		for _, artist := range current.Item.Artists {
+			if strings.EqualFold(artist.Name, command.ExpectedArtist) {
+				return true
+			}
+		}
+		return false
+	}
+	if command.ContextURI != "" {
+		return current.Item.URI != previous
+	}
+	return true // resume, already grounded by the ownership gate
+}

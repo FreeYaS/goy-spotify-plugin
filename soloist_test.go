@@ -395,3 +395,23 @@ func TestIdempotentQueueRetriesOnlyServerFailures(t *testing.T) {
 		t.Fatal("cancelled load retried")
 	}
 }
+
+func TestPlaybackConfirmationRejectsPreviousTrackMetadata(t *testing.T) {
+	old := playback{Playing: true, Item: song("Old Song", "Old Artist", "a")}
+	target := playback{Playing: true, Item: song("Requested Song", "Requested Artist", "b")}
+	track := nativeCommand{Action: "play", URIs: []string{target.Item.URI}}
+	if requestedPlayback(track, old.Item.URI, old) {
+		t.Fatal("old playing track confirmed new request")
+	}
+	if !requestedPlayback(track, old.Item.URI, target) {
+		t.Fatal("requested URI not confirmed")
+	}
+	artist := nativeCommand{Action: "play", ContextURI: "spotify:artist:any", ExpectedArtist: "Requested Artist"}
+	if requestedPlayback(artist, old.Item.URI, old) || !requestedPlayback(artist, old.Item.URI, target) {
+		t.Fatal("artist metadata not grounded")
+	}
+	target.Playing = false
+	if requestedPlayback(track, old.Item.URI, target) {
+		t.Fatal("paused track confirmed as playing")
+	}
+}

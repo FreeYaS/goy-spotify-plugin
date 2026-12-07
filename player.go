@@ -37,6 +37,9 @@ type item struct {
 	} `json:"external_urls"`
 }
 type playback struct {
+	Context struct {
+		URI string `json:"uri"`
+	} `json:"context"`
 	Playing  bool `json:"is_playing"`
 	Progress int  `json:"progress_ms"`
 	Device   struct {
@@ -399,8 +402,14 @@ func (a *app) commandLocked(ctx context.Context, c goyplugin.MediaCommand) error
 		return err
 	}
 	if a.useSoloist {
+		_, _, before := a.soloist.events.snapshot()
 		if err := a.soloistCommand(ctx, command); err != nil {
 			return err
+		}
+		if command.Action == "play" || command.Action == "resume" {
+			if err := a.awaitSoloistPlayback(ctx, command, before.Item.URI); err != nil {
+				return err
+			}
 		}
 		a.signal()
 		return nil
