@@ -231,7 +231,8 @@ func TestNativeSearchTransliteratesBeforeWeb(t *testing.T) {
 func TestDamagedArtistDoesNotRejectIntactSongTitle(t *testing.T) {
 	a := testApp(t)
 	a.searchHints = func(context.Context, string) ([]string, error) {
-		t.Fatal("intact title from Spotify sent to web")
+		// A partial title now goes to web, but unavailable evidence must not
+		// reject the intact Spotify song as previous strict matching did.
 		return nil, nil
 	}
 	want := song("Дробовик", "VELIAL SQUAD", "a")
@@ -243,7 +244,7 @@ func TestDamagedArtistDoesNotRejectIntactSongTitle(t *testing.T) {
 	})
 	out, err := a.resolveTrack(context.Background(), "Unheard Artist", "Включи выловской дробовик.")
 	b, _ := json.Marshal(out)
-	if err != nil || calls != 1 || !strings.Contains(string(b), want.URI) {
+	if err != nil || calls > 3 || !strings.Contains(string(b), want.URI) {
 		t.Fatal(string(b), err, calls)
 	}
 }
@@ -301,5 +302,87 @@ func TestWebResultStillNeedsPlayableSpotifyEntity(t *testing.T) {
 	})
 	if _, err := a.resolveTrack(context.Background(), "ignored", "Включи QZXVNVLKRT"); err == nil {
 		t.Fatal("web text without valid Spotify item became playback")
+	}
+}
+
+// Partial/fuzzy native matches are routing signals, not hard rejections.
+func TestWeakSpotifyResultUsesWebBeforeBroadQueriesAndCachesSuccess(t *testing.T) {
+	for _, tc := range []struct{ source, wrong, hint, right, artist string }{
+		{"Включи песню девочка Вензды", "Девочка", "Девочка Уэнсдей Actual Artist", "Девочка Уэнсдей", "Actual Artist"},
+		{"Включись и тут жду по щит Бигфуд", "Бигуди", "SIDODGI DUBOSHIT Bigfoot", "Bigfoot", "SIDODGI DUBOSHIT"},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			a := testApp(t)
+			calls, hints := 0, 0
+			expectedCalls := 2
+			if len(strings.Fields(tc.source)) > 4 {
+				expectedCalls++
+			}
+			a.searchHints = func(ctx context.Context, source string) ([]string, error) {
+				hints++
+				if source != tc.source {
+					t.Fatal(source)
+				}
+				if len(ctx.Value(catalogEvidenceKey{}).([]string)) == 0 {
+					t.Fatal("catalog evidence missing")
+				}
+				return []string{tc.hint}, nil
+			}
+			want := song(tc.right, tc.artist, "b")
+			a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				calls++
+				q := r.URL.Query().Get("q")
+				rows := []item{song(tc.wrong, "Wrong Artist", "a")}
+				if q == tc.hint {
+					rows = []item{want}
+				} else if q == "бигфуд" {
+					rows = append(rows, want)
+				} else if calls > 1 {
+					t.Fatalf("broad query before web: %s", q)
+				}
+				b, _ := json.Marshal(map[string]any{"tracks": map[string]any{"items": rows}})
+				return response(200, string(b)), nil
+			})
+			out, err := a.resolveTrack(context.Background(), "unheard model guess", tc.source)
+			b, _ := json.Marshal(out)
+			if err != nil || calls != expectedCalls || hints != 1 || !strings.Contains(string(b), want.URI) {
+				t.Fatal(string(b), err, calls, hints)
+			}
+			out, err = a.resolveTrack(context.Background(), "unheard model guess", tc.source)
+			b, _ = json.Marshal(out)
+			if err != nil || calls != expectedCalls+1 || hints != 1 || !strings.Contains(string(b), want.URI) {
+				t.Fatal("cache miss", string(b), err, calls, hints)
+			}
+		})
+	}
+}
+
+func TestWebFailureKeepsSpotifyCandidateButCancellationNeverPlays(t *testing.T) {
+	for _, cancelled := range []bool{false, true} {
+		a := testApp(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		a.searchHints = func(context.Context, string) ([]string, error) {
+			if cancelled {
+				cancel()
+			}
+			return nil, context.DeadlineExceeded
+		}
+		want := song("Девочка", "Catalog Artist", "a")
+		a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			b, _ := json.Marshal(map[string]any{"tracks": map[string]any{"items": []item{want}}})
+			return response(200, string(b)), nil
+		})
+		out, err := a.resolveTrack(ctx, "ignored", "Включи песню девочка Вензды")
+		if cancelled {
+			if err == nil {
+				t.Fatal("cancelled search accepted", out)
+			}
+			continue
+		}
+		b, _ := json.Marshal(out)
+		if err != nil || !strings.Contains(string(b), want.URI) {
+			t.Fatal("web failure rejected fallback", err, string(b))
+		}
 	}
 }

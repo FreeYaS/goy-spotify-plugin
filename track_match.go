@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/url"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -66,8 +67,36 @@ func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artis
 	requestCount := 0
 	candidates := []item{}
 	allowArtist := artistOnly || (artist == "" && !explicitTrackRequest(raw))
+	// This cache belongs to the serialized account operation. Store only web
+	// spellings that Spotify actually resolved, never guessed URIs or failures.
+	cacheKey := fmt.Sprintf("%t:%t:%s", artistOnly, allowArtist, full)
+	if cached, ok := a.catalogCache[cacheKey]; ok && time.Since(cached.At) < 15*time.Minute {
+		queries = append([]string{cached.Query}, queries...)
+		resolvedQueries[cached.Query] = true
+	}
+	var fallback item
+	fallbackKind := ""
+	selectItem := func(chosen item, kind, route string) (any, error) {
+		a.p.Log.Printf("spotify search selected %s: %s; uri=%s; search=%s; queries=%d", kind, trackDescription(chosen), chosen.URI, route, requestCount)
+		body, err := playURI(chosen.URI)
+		if err == nil && kind == "artist" {
+			body.(map[string]any)["expected_artist"] = chosen.Name
+		}
+		return body, err
+	}
+	remember := func(query string) {
+		if a.catalogCache == nil || len(a.catalogCache) >= 32 {
+			a.catalogCache = make(map[string]catalogSpelling)
+		}
+		a.catalogCache[cacheKey] = catalogSpelling{Query: query, At: time.Now()}
+	}
 	hintsRequested := false
+	focusedRequested := false
+	evidence := []string{}
 	for i := 0; i < len(queries); i++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		query := queries[i]
 		if requestCount >= 5 {
 			break
@@ -99,6 +128,14 @@ func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artis
 		if err := a.request(ctx, "GET", "/search?"+q.Encode(), nil, &results); err != nil {
 			return nil, err
 		}
+		if !resolvedQueries[query] {
+			for j, c := range results.Tracks.Items {
+				if j >= 3 || len(evidence) >= 9 {
+					break
+				}
+				evidence = append(evidence, trackDescription(c))
+			}
+		}
 		route := "spotify"
 		if resolvedQueries[query] {
 			route = "web-fallback"
@@ -115,14 +152,13 @@ func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artis
 			selectedArtist, artistFound = chooseArtist(selectionTitle, results.Artists.Items)
 		}
 		if artistFound {
-			chosen := selectedArtist
-
-			a.p.Log.Printf("spotify search selected artist: %s; uri=%s; search=%s; queries=%d", chosen.Name, chosen.URI, route, requestCount)
-			body, err := playURI(chosen.URI)
-			if err == nil {
-				body.(map[string]any)["expected_artist"] = chosen.Name
+			if resolvedQueries[query] || nameScore(title, selectedArtist.Name) >= .85 || a.searchHints == nil {
+				if resolvedQueries[query] {
+					remember(query)
+				}
+				return selectItem(selectedArtist, "artist", route)
 			}
-			return body, err
+			fallback, fallbackKind = selectedArtist, "artist"
 		}
 		for _, candidate := range results.Tracks.Items {
 			if !seenTracks[candidate.URI] && strings.HasPrefix(candidate.URI, "spotify:track:") {
@@ -137,31 +173,89 @@ func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artis
 			selectedTrack, trackFound = chooseTrack(title, artist, candidates)
 		}
 		if chosen, ok := selectedTrack, trackFound; ok && !artistOnly {
-			a.p.Log.Printf("spotify search selected: %s; uri=%s; search=%s; queries=%d", trackDescription(chosen), chosen.URI, route, requestCount)
-			return playURI(chosen.URI)
+			if resolvedQueries[query] || completeTrackMatch(title, artist, chosen) || a.searchHints == nil {
+				if resolvedQueries[query] {
+					remember(query)
+				}
+				return selectItem(chosen, "track", route)
+			}
+			if fallbackKind == "" {
+				fallback, fallbackKind = chosen, "track"
+			}
 		}
 		// The web result resolves spelling/word order. Spotify remains the
 		// source of playable URIs; do not reapply ASR similarity to this query.
-		if i == len(queries)-1 && !hintsRequested && a.searchHints != nil {
+		if (fallbackKind != "" || i == len(queries)-1) && !hintsRequested && a.searchHints != nil {
+			// With a damaged leading artist, the final word may be the intact
+			// title. Gather one focused catalog shortlist before asking web.
+			if !focusedRequested && artist == "" && len(words) >= 3 && !artistOnly {
+				focusedRequested = true
+				focus := words[len(words)-1]
+				if !seenQueries[focus] {
+					tail := append([]string{focus}, queries[i+1:]...)
+					queries = append(queries[:i+1:i+1], tail...)
+					continue
+				}
+			}
 			hintsRequested = true
-			hints, err := a.searchHints(ctx, raw)
+			start := time.Now()
+			hints, err := a.searchHints(context.WithValue(ctx, catalogEvidenceKey{}, evidence), raw)
+			a.p.Log.Printf("spotify discovery: seconds=%.2f; hints=%d; fallback=%t; failed=%t", time.Since(start).Seconds(), len(hints), fallbackKind != "", err != nil)
 			if err == nil {
+				insert := []string{}
 				for _, hint := range hints {
-					if len(queries) >= 5 {
+					if len(insert) >= 2 {
 						break
 					}
 					hint = strings.TrimSpace(hint)
 					if hint != "" && !resolvedQueries[hint] && len([]rune(hint)) <= 100 {
 						a.p.Log.Printf("spotify discovery query: %q", hint)
-						queries = append(queries, hint)
+						insert = append(insert, hint)
 						resolvedQueries[hint] = true
 					}
 				}
+				// Resolve evidence before broadening/shortening the original query.
+				tail := append(insert, queries[i+1:]...)
+				queries = append(queries[:i+1:i+1], tail...)
 			}
 		}
 	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if fallbackKind != "" {
+		return selectItem(fallback, fallbackKind, "spotify-fallback")
+	}
 	a.p.Log.Printf("spotify search unresolved: request=%q; candidates=%d", raw, len(candidates))
 	return nil, errTrackUnclear
+}
+
+type catalogSpelling struct {
+	Query string
+	At    time.Time
+}
+
+// Confidence routes uncertain results to web; it never rejects a playable
+// fallback. Partial titles alone must not outrank the rest of the utterance.
+func completeTrackMatch(title, artist string, c item) bool {
+	title = withoutTypeWords(title)
+	if artist != "" {
+		for _, ar := range c.Artists {
+			if titleScore(title, baseTitle(c.Name)) >= .88 && nameScore(artist, ar.Name) >= .9 {
+				return true
+			}
+		}
+		return false
+	}
+	if titleScore(title, baseTitle(c.Name)) >= .88 {
+		return true
+	}
+	for _, ar := range c.Artists {
+		if titleScore(title, baseTitle(c.Name)+" "+ar.Name) >= .88 || titleScore(title, ar.Name+" "+baseTitle(c.Name)) >= .88 {
+			return true
+		}
+	}
+	return false
 }
 
 func explicitTrackRequest(raw string) bool {

@@ -153,3 +153,21 @@ func TestGenericMusicRequestsKeepEmptySearchAndNamedSongsStaySpecific(t *testing
 		}
 	}
 }
+
+func TestConversationalSongReferenceUsesResolvedDialogQuery(t *testing.T) {
+	for _, source := range []string{"Включи её", "Поставь этот трек", "Включи эту песню пожалуйста", "Включи его"} {
+		c, err := normalizeRequest(goyplugin.MediaCommand{Action: "play", Source: source, Query: "Discussed Song Actual Artist"}, "")
+		if err != nil || c.Source != "" || c.Query != "Discussed Song Actual Artist" || c.Kind != "track" {
+			t.Fatal(source, c, err)
+		}
+	}
+	for _, source := range []string{"Включи её влюбленные глаза", "Включи этот трек группы Пример", "Включи песню Девочка"} {
+		c, err := normalizeRequest(goyplugin.MediaCommand{Action: "play", Source: source, Query: "Invented Historical Artist"}, "")
+		if err != nil || c.Source != source {
+			t.Fatal("named request delegated to history", source, c, err)
+		}
+	}
+	if _, err := normalizeRequest(goyplugin.MediaCommand{Action: "play", Source: "Включи её", Query: "её"}, ""); err == nil {
+		t.Fatal("pronoun searched as a title")
+	}
+}

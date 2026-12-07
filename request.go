@@ -14,6 +14,15 @@ func normalizeRequest(c goyplugin.MediaCommand, currentArtist string) (goyplugin
 		return c, nil
 	}
 	raw := strings.ToLower(strings.TrimSpace(c.Source))
+	// An explicit reference delegates entity resolution to the dialog model,
+	// which has the conversation. Never search for the pronoun itself.
+	if conversationalTrackReference(raw) {
+		if strings.TrimSpace(c.Query) == "" || conversationalTrackReference(c.Query) {
+			return c, errors.New("Уточните, какую из обсуждавшихся песен включить.")
+		}
+		c.Kind, c.Source = "track", ""
+		return c, nil
+	}
 	if genericMusicRequest(raw) {
 		c.Kind = ""
 		c.Query = ""
@@ -67,6 +76,18 @@ func normalizeRequest(c goyplugin.MediaCommand, currentArtist string) (goyplugin
 		c.Query = title
 	}
 	return c, nil
+}
+
+func conversationalTrackReference(raw string) bool {
+	title, artist := trackRequest(raw)
+	if artist != "" {
+		return false
+	}
+	switch title {
+	case "её", "ее", "его", "это", "эту", "эту песню", "этот трек", "эту музыку", "песню эту", "трек этот":
+		return true
+	}
+	return false
 }
 
 // Generic listening requests must not become a catalogue search for "музыку".

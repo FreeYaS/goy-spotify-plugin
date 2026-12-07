@@ -26,6 +26,7 @@ type publisher struct {
 }
 
 type app struct {
+	catalogCache                   map[string]catalogSpelling // guarded by mu
 	searchHints                    func(context.Context, string) ([]string, error)
 	operationWG                    sync.WaitGroup
 	operationMu                    sync.Mutex
