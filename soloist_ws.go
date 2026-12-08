@@ -19,17 +19,18 @@ import (
 
 // Soloist's local WebSocket is private, not routed through the network proxy.
 type soloistEvents struct {
-	mu          sync.Mutex
-	conn        *websocket.Conn
-	commandMu   sync.Mutex
-	pending     chan bool
-	pendingName string
-	state       map[string]json.RawMessage
-	loggedIn    bool
-	active      bool
-	playing     atomic.Bool
-	ownerOK     atomic.Bool
-	deviceID    string
+	mu             sync.Mutex
+	conn           *websocket.Conn
+	commandMu      sync.Mutex
+	pending        chan bool
+	pendingName    string
+	state          map[string]json.RawMessage
+	loggedIn       bool
+	active         bool
+	playing        atomic.Bool
+	ownerOK        atomic.Bool
+	deviceID       string
+	optionsChanged chan struct{}
 }
 
 func (s *soloistEvents) command(ctx context.Context, name string, fields map[string]any) error {
@@ -72,6 +73,11 @@ func (s *soloistEvents) snapshot() (bool, bool, playback) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var p playback
+	var options struct {
+		Shuffle *bool `json:"shuffle"`
+	}
+	json.Unmarshal(s.state["options"], &options)
+	p.Shuffle = options.Shuffle
 	p.Device.ID = s.deviceID
 	var status string
 	json.Unmarshal(s.state["status"], &status)
@@ -193,6 +199,8 @@ func (a *app) soloistEventLoop(ctx context.Context, s *soloistEvents) {
 				s.state["item"] = ev["item"]
 			case "playback_changed":
 				s.state["status"] = ev["status"]
+			case "options_changed":
+				s.state["options"] = ev["options"]
 			case "position_sync":
 				s.state["position"] = ev["position"]
 			case "command_result":
@@ -211,6 +219,10 @@ func (a *app) soloistEventLoop(ctx context.Context, s *soloistEvents) {
 					default:
 					}
 				}
+			}
+			if (kind == "options_changed" || kind == "playback_state") && s.optionsChanged != nil {
+				close(s.optionsChanged)
+				s.optionsChanged = nil
 			}
 			var st string
 			json.Unmarshal(s.state["status"], &st)

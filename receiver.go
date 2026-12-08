@@ -161,7 +161,7 @@ func (a *app) ensureReceiver(ctx context.Context) error {
 		return errors.New("в сборке отсутствует проигрыватель Spotify Connect")
 	}
 	// Registration must precede the core's PCM handshake.
-	if err = a.p.MediaUpdate(ctx, goyplugin.MediaState{Player: "spotify", Name: "Spotify", State: goyplugin.MediaStopped, Can: capabilities}); err != nil {
+	if err = a.p.MediaUpdate(ctx, goyplugin.MediaState{Player: "spotify", Name: "Spotify", State: goyplugin.MediaStopped, Can: a.mediaCapabilities()}); err != nil {
 		return err
 	}
 	stream, err := a.p.MusicStream(ctx, "spotify", 44100, 2)

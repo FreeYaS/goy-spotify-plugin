@@ -40,8 +40,9 @@ type playback struct {
 	Context struct {
 		URI string `json:"uri"`
 	} `json:"context"`
-	Playing  bool `json:"is_playing"`
-	Progress int  `json:"progress_ms"`
+	Playing  bool  `json:"is_playing"`
+	Shuffle  *bool `json:"shuffle_state"`
+	Progress int   `json:"progress_ms"`
 	Device   struct {
 		ID   string `json:"id"`
 		Name string `json:"name"`
@@ -209,8 +210,9 @@ func (a *app) syncPlayback(ctx context.Context) error {
 	} else if err := a.request(ctx, "GET", "/me/player", nil, &p); err != nil {
 		return err
 	}
-	state := goyplugin.MediaState{Player: "spotify", Name: "Spotify", State: goyplugin.MediaStopped, Can: capabilities, Error: a.last.Error}
+	state := goyplugin.MediaState{Player: "spotify", Name: "Spotify", State: goyplugin.MediaStopped, Can: a.mediaCapabilities(), Error: a.last.Error}
 	if p.Device.Name == a.deviceName() && p.Item.URI != "" {
+		state.Shuffle = p.Shuffle
 		state.State = goyplugin.MediaPaused
 		if p.Playing {
 			state.State = goyplugin.MediaPlaying
@@ -308,7 +310,7 @@ func (a *app) command(ctx context.Context, c goyplugin.MediaCommand) error {
 func (a *app) reportOperation(ctx context.Context, pending bool, message string) {
 	state := a.last
 	if state.Player == "" {
-		state = goyplugin.MediaState{Player: "spotify", Name: "Spotify", State: goyplugin.MediaStopped, Can: capabilities}
+		state = goyplugin.MediaState{Player: "spotify", Name: "Spotify", State: goyplugin.MediaStopped, Can: a.mediaCapabilities()}
 	}
 	state.Pending = pending
 	state.Error = message
@@ -327,6 +329,10 @@ func (a *app) commandLocked(ctx context.Context, c goyplugin.MediaCommand) error
 	}
 	if c.Action == "play" && c.Kind == "artist" && c.Source != "" && !explicitTrackRequest(c.Source) && !groundedArtistEvidence(c.Source, c.Query, a.last.Track.Artist) {
 		return errors.New("Исполнитель не подтверждён исходной фразой. Уточните имя группы или исполнителя; музыка не изменена.")
+	}
+	// Changing queue order must never start or activate a receiver.
+	if c.Action == "shuffle" || c.Action == "unshuffle" {
+		return a.setShuffle(ctx, c.Action == "shuffle")
 	}
 	if err := a.ensureReceiver(ctx); err != nil {
 		return err

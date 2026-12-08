@@ -1,4 +1,4 @@
-github.com/FreeYaS/goy-core v0.0.0-20261208010427-010a5fd5ccd6 h1:3UFtQMVs2wWgjVEBS9q+EQBDCKsS+POOKBJodiC1cwA=
-github.com/FreeYaS/goy-core v0.0.0-20261208010427-010a5fd5ccd6/go.mod h1:/zBia2hbPaO4JKvkjyubmNqE6bNKpqwT+sesfZY2U2k=
+github.com/FreeYaS/goy-core v0.0.0-20261208110425-bda9fb1125cf h1:H282cnVUguLEvbwZqWrTKakOFC7AFobT5sWBtyvnvC8=
+github.com/FreeYaS/goy-core v0.0.0-20261208110425-bda9fb1125cf/go.mod h1:/zBia2hbPaO4JKvkjyubmNqE6bNKpqwT+sesfZY2U2k=
 github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNUA=
 github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=

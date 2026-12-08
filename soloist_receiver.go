@@ -160,7 +160,7 @@ func (a *app) ensureSoloist(ctx context.Context) error {
 	if _, err = os.Stat(filepath.Join(run, "pulse.sock")); err != nil {
 		return fail(errors.New("Аудиовывод Soloist не готов."))
 	}
-	if err = a.p.MediaUpdate(ctx, goyplugin.MediaState{Player: "spotify", Name: "Spotify", State: goyplugin.MediaStopped, Can: capabilities}); err != nil {
+	if err = a.p.MediaUpdate(ctx, goyplugin.MediaState{Player: "spotify", Name: "Spotify", State: goyplugin.MediaStopped, Can: a.mediaCapabilities()}); err != nil {
 		return fail(err)
 	}
 	r.stream, err = a.p.MusicStream(ctx, "spotify", 44100, 2)

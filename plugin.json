@@ -1,7 +1,7 @@
 {
   "id": "spotify",
   "name": "Spotify",
-  "version": "0.8.13",
+  "version": "0.8.14",
   "api": 2,
   "description": "Музыка, плейлисты и избранное — голосом и из панели",
   "exec": [
