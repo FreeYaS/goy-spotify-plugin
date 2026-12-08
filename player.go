@@ -444,6 +444,17 @@ func playURI(uri string) (any, error) {
 }
 func (a *app) resolve(ctx context.Context, query, kind string) (any, error) {
 	query = strings.TrimSpace(query)
+	// The model can mistake a spoken personal playlist title for Favorites.
+	// Preserve an exact saved title before choosing Spotify's liked library.
+	if kind == "favorites" && query != "" && !favoritePlaylistQuery(query) {
+		p, _, err := a.savedPlaylist(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		if p != nil {
+			return p.play()
+		}
+	}
 	if kind == "favorites" || (kind == "playlist" && favoritePlaylistQuery(query)) {
 		return a.favoritesContext(ctx)
 	}
@@ -536,27 +547,20 @@ func (a *app) resolve(ctx context.Context, query, kind string) (any, error) {
 	}
 	// Exact saved playlist names win over unrelated catalog search results.
 	if kind == "playlist" {
-		for offset := 0; offset < 100; offset += 50 {
-			var page struct {
-				Items []item `json:"items"`
-				Next  string `json:"next"`
-			}
-			if err := a.request(ctx, "GET", "/me/playlists?limit=50&offset="+strconv.Itoa(offset), nil, &page); err != nil {
-				return nil, err
-			}
-			for _, p := range page.Items {
-				if strings.EqualFold(p.Name, query) && p.URI != "" {
-					return playURI(p.URI)
-				}
-			}
-			if page.Next == "" {
-				break
-			}
+		p, saved, err := a.savedPlaylist(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		if p != nil {
+			return p.play()
+		}
+		if personalPlaylistReference(query) {
+			return nil, clarifyPersonalPlaylist(saved)
 		}
 	}
 	q := url.Values{"q": {query}, "type": {kind}, "limit": {"5"}}
 	var results map[string]struct {
-		Items []item `json:"items"`
+		Items []playlistEntry `json:"items"`
 	}
 	if err := a.request(ctx, "GET", "/search?"+q.Encode(), nil, &results); err != nil {
 		return nil, err
@@ -567,6 +571,9 @@ func (a *app) resolve(ctx context.Context, query, kind string) (any, error) {
 	}
 	for _, i := range items {
 		if i.URI != "" {
+			if kind == "playlist" {
+				return i.play()
+			}
 			return playURI(i.URI)
 		}
 	}
