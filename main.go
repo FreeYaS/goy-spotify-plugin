@@ -82,6 +82,7 @@ func main() {
 	a.searchHints = a.modelSearchHints
 	a.registerMusicSearch()
 	p.Player("spotify", a.command)
+	p.ReplaceWhen("media.artwork", map[string]string{"player": "spotify"}, a.artwork)
 	p.OnService = a.service
 	p.OnSettings = func(p *goyplugin.Plugin) { a.applySettings(p.CurrentSettings()) }
 	p.OnInit = func(p *goyplugin.Plugin) error {
