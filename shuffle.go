@@ -15,7 +15,7 @@ import (
 func (a *app) mediaCapabilities() []string {
 	can := slices.Clone(capabilities)
 	for _, action := range []string{"shuffle", "unshuffle"} {
-		if slices.Contains(a.p.MediaActions, action) {
+		if slices.Contains(a.p.MediaActions, action) && (!a.useSoloist || a.soloist == nil || a.soloist.events.shuffleAvailable()) {
 			can = append(can, action)
 		}
 	}
@@ -30,6 +30,9 @@ func (a *app) setShuffle(ctx context.Context, enabled bool) error {
 			return errors.New("Spotify Connect на колонке ещё не готов.")
 		}
 		s := &a.soloist.events
+		if !s.shuffleAvailable() {
+			return errors.New("Spotify не разрешает перемешивание текущей очереди. Откройте плейлист или понравившиеся треки.")
+		}
 		logged, active, p := s.snapshot()
 		if !logged || !active || p.Item.URI == "" {
 			return errors.New("На колонке нет текущей очереди для перемешивания.")
@@ -97,4 +100,21 @@ func (s *soloistEvents) waitShuffle(ctx context.Context, enabled bool) error {
 			return errors.New("Spotify пока не подтвердил изменение перемешивания.")
 		}
 	}
+}
+
+// An advertised empty actions object means explicitly unavailable. Older
+// receivers without the field keep their previous compatibility behavior.
+func (s *soloistEvents) shuffleAvailable() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	raw, known := s.state["available_actions"]
+	if !known {
+		return true
+	}
+	var actions map[string]json.RawMessage
+	if json.Unmarshal(raw, &actions) != nil {
+		return false
+	}
+	_, ok := actions["shuffle"]
+	return ok
 }

@@ -57,3 +57,20 @@ func (a *app) artwork(ctx context.Context, in json.RawMessage) (any, error) {
 		Data []byte `json:"data"`
 	}{data}, nil
 }
+
+// Older API-1 cores have no artwork point. Keep playback available there.
+func (a *app) registerOptionalArtwork(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	points, err := a.p.Points(ctx)
+	if err != nil {
+		a.p.Log.Printf("optional artwork capability unavailable")
+		return
+	}
+	for _, point := range points {
+		if point.Name == "media.artwork" {
+			a.p.ReplaceWhen("media.artwork", map[string]string{"player": "spotify"}, a.artwork)
+			return
+		}
+	}
+}

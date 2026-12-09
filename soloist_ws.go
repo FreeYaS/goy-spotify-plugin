@@ -183,6 +183,9 @@ func (a *app) soloistEventLoop(ctx context.Context, s *soloistEvents) {
 			if s.state == nil {
 				s.state = map[string]json.RawMessage{}
 			}
+			if raw, ok := ev["available_actions"]; ok {
+				s.state["available_actions"] = raw
+			}
 			switch kind {
 			case "auth_state":
 				s.ownerOK.Store(false)
@@ -228,6 +231,13 @@ func (a *app) soloistEventLoop(ctx context.Context, s *soloistEvents) {
 			json.Unmarshal(s.state["status"], &st)
 			s.playing.Store(st == "playing" && s.loggedIn && s.active)
 			s.mu.Unlock()
+			if kind == "track_changed" || kind == "context_changed" || kind == "device_changed" {
+				// Refresh action availability with the new context; query replies
+				// are playback_state, never command_result for a control.
+				if wsjson.Write(ctx, conn, map[string]string{"type": "command", "command": "get_state"}) != nil {
+					break
+				}
+			}
 			a.signal()
 		}
 		conn.CloseNow()

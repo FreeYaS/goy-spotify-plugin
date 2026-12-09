@@ -187,3 +187,25 @@ func TestSoloistShuffleStateUnknownIsNotOff(t *testing.T) {
 		t.Fatal("explicit false missing")
 	}
 }
+
+func TestAdvertisedQueueWithoutShuffleRejectsImmediately(t *testing.T) {
+	a := testApp(t)
+	a.useSoloist = true
+	a.soloist = &soloistReceiver{}
+	a.p.MediaActions = []string{"shuffle", "unshuffle"}
+	s := &a.soloist.events
+	s.ownerOK.Store(true)
+	s.state = map[string]json.RawMessage{"available_actions": json.RawMessage(`{"pause":{},"seek":{}}`)}
+	if slices.Contains(a.mediaCapabilities(), "shuffle") {
+		t.Fatal("unsupported shuffle exposed")
+	}
+	start := time.Now()
+	err := a.setShuffle(context.Background(), true)
+	if err == nil || time.Since(start) > time.Second {
+		t.Fatal("unsupported shuffle waited", err)
+	}
+	s.state["available_actions"] = json.RawMessage(`{"shuffle":{}}`)
+	if !slices.Contains(a.mediaCapabilities(), "shuffle") {
+		t.Fatal("available shuffle hidden")
+	}
+}

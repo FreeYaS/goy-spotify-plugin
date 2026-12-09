@@ -321,6 +321,8 @@ func (a *app) reportOperation(ctx context.Context, pending bool, message string)
 func (a *app) commandLocked(ctx context.Context, c goyplugin.MediaCommand) error {
 	if c.Action == "resume" && a.last.Track.URI == "" {
 		c.Action = "play"
+		c.Kind = "favorites"
+		c.Query = ""
 	}
 	var normalizeErr error
 	c, normalizeErr = normalizeRequest(c, a.last.Track.Artist)
@@ -353,6 +355,9 @@ func (a *app) commandLocked(ctx context.Context, c goyplugin.MediaCommand) error
 		}
 		if current.Device.ID != device || !strings.HasPrefix(current.Item.URI, "spotify:track:") {
 			return errors.New("на колонке сейчас нет трека для лайка")
+		}
+		if strings.HasPrefix(c.Query, "spotify:track:") && c.Query != current.Item.URI {
+			return errors.New("Трек изменился; лайк не отправлен другому треку")
 		}
 		method := "PUT"
 		if c.Action == "unlike" {

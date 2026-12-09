@@ -54,6 +54,7 @@ os.write(1,bytes([1,0,2,0]))
 for line in sys.stdin:
  request=json.loads(line)
  with open(os.path.join(os.path.dirname(__file__),'commands.test'),'a') as f:f.write(request['action']+'\n')
+ with open(os.path.join(os.path.dirname(__file__),'requests.test'),'a') as f:f.write(json.dumps(request)+'\n')
  sys.stderr.write('GOY_CONTROL:'+json.dumps({'id':request['id'],'ok':True})+'\n');sys.stderr.flush()
 `
 
@@ -171,6 +172,9 @@ for line in sys.stdin:
 		mutations = append(mutations, r.Method+" "+r.URL.Path)
 		return response(204, ""), nil
 	})
+	if err = a.command(ctx, goyplugin.MediaCommand{Player: "spotify", Action: "like", Query: "spotify:track:another-track"}); err == nil || len(mutations) != 0 {
+		t.Fatal("like applied after expected track changed", err, mutations)
+	}
 	for _, action := range []string{"like", "unlike", "next", "previous", "pause"} {
 		if err = a.command(ctx, goyplugin.MediaCommand{Player: "spotify", Action: action}); err != nil {
 			t.Fatal(action, err)
@@ -185,6 +189,19 @@ for line in sys.stdin:
 	commands, err := os.ReadFile(filepath.Join(a.p.Dir, "commands.test"))
 	if err != nil || string(commands) != "next\nprevious\npause\nplay\n" {
 		t.Fatal("commands did not use private native control", string(commands), err)
+	}
+	a.last.Track = goyplugin.MediaTrack{}
+	if err = a.commandLocked(ctx, goyplugin.MediaCommand{Player: "spotify", Action: "resume"}); err != nil {
+		t.Fatal("empty resume failed", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(a.p.Dir, "requests.test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	var cold nativeCommand
+	if json.Unmarshal([]byte(lines[len(lines)-1]), &cold) != nil || cold.ContextURI != "spotify:user:test-user:collection" || cold.Action != "play" {
+		t.Fatal("cold start did not select owner favorites", cold)
 	}
 	a.stopReceiver()
 	if a.receiver != nil {

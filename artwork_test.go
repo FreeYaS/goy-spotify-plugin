@@ -3,11 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/FreeYaS/goy-core/pkg/goyplugin"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 type coverRoundTrip func(*http.Request) (*http.Response, error)
@@ -51,5 +54,48 @@ func TestCurrentArtworkUsesProviderTransportWithoutCredentials(t *testing.T) {
 	})
 	if _, err := a.artwork(context.Background(), b); err == nil {
 		t.Fatal("oversized response accepted")
+	}
+}
+
+func TestOptionalArtworkOnOldAndNewHosts(t *testing.T) {
+	for _, supported := range []bool{false, true} {
+		t.Run(fmt.Sprint(supported), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			c, p := net.Pipe()
+			defer c.Close()
+			defer p.Close()
+			a := newApp(goyplugin.New(), ctx)
+			defer a.cancel()
+			a.p.OnInit = func(_ *goyplugin.Plugin) error { a.registerOptionalArtwork(ctx); return nil }
+			core := goyplugin.NewConn(c, c, func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+				if method != goyplugin.MList {
+					return nil, fmt.Errorf("unexpected %s", method)
+				}
+				points := []goyplugin.PointInfo{{Name: "media.player"}}
+				if supported {
+					points = append(points, goyplugin.PointInfo{Name: "media.artwork"})
+				}
+				return points, nil
+			})
+			go core.Run(ctx)
+			go a.p.Serve(ctx, p, p)
+			var result goyplugin.InitResult
+			if err := core.Call(ctx, "initialize", goyplugin.InitParams{ID: "spotify"}, &result); err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, h := range result.Hooks {
+				if h.Point == "media.artwork" {
+					found = true
+					if h.When["player"] != "spotify" {
+						t.Fatal("unfiltered hook")
+					}
+				}
+			}
+			if found != supported {
+				t.Fatal("optional hook mismatch", result.Hooks)
+			}
+		})
 	}
 }
