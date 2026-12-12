@@ -252,6 +252,36 @@ func TestResumePreservesQueueAndURIValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveSpotifyLinkMatchesRequestedKind(t *testing.T) {
+	a := testApp(t)
+	const id = "1234567890123456789012"
+	for _, tc := range []struct{ name, kind, query, want string }{
+		{"track URI as playlist", "playlist", "spotify:track:" + id, ""},
+		{"track URL as playlist", "playlist", "https://open.spotify.com/track/" + id + "?si=test", ""},
+		{"track URI as album", "album", "spotify:track:" + id, ""},
+		{"track URI as genre", "genre", "spotify:track:" + id, ""},
+		{"playlist URI as album", "album", "spotify:playlist:" + id, ""},
+		{"matching playlist URI", "playlist", "spotify:playlist:" + id, `{"context_uri":"spotify:playlist:` + id + `"}`},
+		{"matching album URL", "album", "https://open.spotify.com/album/" + id, `{"context_uri":"spotify:album:` + id + `"}`},
+		{"untyped track URI", "", "spotify:track:" + id, `{"uris":["spotify:track:` + id + `"]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := a.resolve(t.Context(), tc.query, tc.kind)
+			if tc.want == "" {
+				if err == nil || out != nil {
+					t.Fatalf("mismatched link produced playback: %v, %v", out, err)
+				}
+				return
+			}
+			body, _ := json.Marshal(out)
+			if err != nil || string(body) != tc.want {
+				t.Fatalf("got %s, %v; want %s", body, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestDeviceSelectionNeverFallsBackToPhone(t *testing.T) {
 	a := testApp(t)
 	a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {

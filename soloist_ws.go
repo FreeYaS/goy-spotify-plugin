@@ -26,19 +26,30 @@ type soloistEvents struct {
 	pendingName    string
 	state          map[string]json.RawMessage
 	loggedIn       bool
+	loginReady     chan struct{}
+	playPending    bool // dispatched Play without a confirming playback event
+	cold           bool
 	active         bool
 	playing        atomic.Bool
 	ownerOK        atomic.Bool
 	deviceID       string
 	optionsChanged chan struct{}
+	offlineSince   time.Time
+	session        uint64
+	shuffleBlocked bool
 }
 
 func (s *soloistEvents) command(ctx context.Context, name string, fields map[string]any) error {
+	return s.sendCommand(ctx, name, fields, 0)
+}
+
+func (s *soloistEvents) sendCommand(ctx context.Context, name string, fields map[string]any, session uint64) error {
 	s.commandMu.Lock()
 	defer s.commandMu.Unlock()
 	s.mu.Lock()
 	conn := s.conn
-	if conn == nil {
+	commandSession := s.session
+	if conn == nil || (name == "set_shuffle" && (!s.canShuffleLocked(session) || s.shuffleBlocked)) {
 		s.mu.Unlock()
 		return errors.New("Soloist ещё подключается. Повторите через несколько секунд.")
 	}
@@ -52,23 +63,65 @@ func (s *soloistEvents) command(ctx context.Context, name string, fields map[str
 	}
 	fields["type"] = "command"
 	fields["command"] = name
-	if err := wsjson.Write(ctx, conn, fields); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Cancelling a websocket write closes the shared connection. Finish the
+	// local frame so Stop can use it, but let Stop interrupt the ACK wait.
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	writeErr := wsjson.Write(writeCtx, conn, fields)
+	cancel()
+	if writeErr != nil {
 		return errors.New("Соединение с Soloist закрыто.")
 	}
 	timer := time.NewTimer(6 * time.Second)
 	defer timer.Stop()
+	var err error
 	select {
 	case ok := <-reply:
 		if !ok {
 			return errors.New("Soloist не принял команду.")
 		}
-		return nil
 	case <-ctx.Done():
-		return ctx.Err()
+		err = ctx.Err()
 	case <-timer.C:
-		return errors.New("Soloist не подтвердил команду.")
+		err = errors.New("Soloist не подтвердил команду.")
+	}
+	if name == "play" {
+		// A written command can take effect even if its ACK hasn't arrived.
+		s.markPlayPending(commandSession)
+	} else if name == "pause" && err == nil {
+		s.clearPlayPending()
+	}
+	return err
+}
+
+func (s *soloistEvents) markPlayPending(session uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.session == session {
+		s.playPending = true
 	}
 }
+
+func (s *soloistEvents) clearPlayPending() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.playPending = false
+}
+
+func (s *soloistEvents) needsPause() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loggedIn && s.ownerOK.Load() && (s.playPending || (s.active && s.playbackStatusLocked() == "playing"))
+}
+
+func (s *soloistEvents) playbackStatusLocked() string {
+	var status string
+	json.Unmarshal(s.state["status"], &status)
+	return status
+}
+
 func (s *soloistEvents) snapshot() (bool, bool, playback) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -79,9 +132,8 @@ func (s *soloistEvents) snapshot() (bool, bool, playback) {
 	json.Unmarshal(s.state["options"], &options)
 	p.Shuffle = options.Shuffle
 	p.Device.ID = s.deviceID
-	var status string
-	json.Unmarshal(s.state["status"], &status)
-	p.Playing = status == "playing"
+	// Connect also sends the account’s playback state while another device plays.
+	p.Playing = s.loggedIn && s.active && s.ownerOK.Load() && s.playbackStatusLocked() == "playing"
 	var entity struct {
 		URI         string `json:"uri"`
 		Decorations struct {
@@ -107,6 +159,7 @@ func (s *soloistEvents) snapshot() (bool, bool, playback) {
 			} `json:"parent"`
 			Creators []struct {
 				Entity struct {
+					URI         string `json:"uri"`
 					Decorations struct {
 						Identity struct {
 							Name string `json:"name"`
@@ -122,9 +175,7 @@ func (s *soloistEvents) snapshot() (bool, bool, playback) {
 	p.Item.Duration = entity.Decorations.Playback.Duration
 	p.Item.Album.Name = entity.Decorations.Parent.Entity.Decorations.Identity.Name
 	for _, ar := range entity.Decorations.Creators {
-		p.Item.Artists = append(p.Item.Artists, struct {
-			Name string `json:"name"`
-		}{ar.Entity.Decorations.Identity.Name})
+		p.Item.Artists = append(p.Item.Artists, credit{Name: ar.Entity.Decorations.Identity.Name, URI: ar.Entity.URI})
 	}
 	for _, im := range entity.Decorations.Visual.Cover {
 		p.Item.Album.Images = append(p.Item.Album.Images, struct {
@@ -171,7 +222,10 @@ func (a *app) soloistEventLoop(ctx context.Context, s *soloistEvents) {
 		conn.SetReadLimit(512 << 10)
 		s.mu.Lock()
 		s.conn = conn
+		s.session++
 		s.mu.Unlock()
+		var requested time.Time
+		var dirty bool
 		for {
 			var ev map[string]json.RawMessage
 			if wsjson.Read(ctx, conn, &ev) != nil {
@@ -183,13 +237,13 @@ func (a *app) soloistEventLoop(ctx context.Context, s *soloistEvents) {
 			if s.state == nil {
 				s.state = map[string]json.RawMessage{}
 			}
-			if raw, ok := ev["available_actions"]; ok {
-				s.state["available_actions"] = raw
-			}
 			switch kind {
 			case "auth_state":
-				s.ownerOK.Store(false)
+				s.resetSessionLocked()
 				json.Unmarshal(ev["logged_in"], &s.loggedIn)
+				if s.loggedIn {
+					s.loginReadyLocked()
+				}
 				json.Unmarshal(ev["is_active"], &s.active)
 			case "playback_state":
 				for k, v := range ev {
@@ -223,29 +277,40 @@ func (a *app) soloistEventLoop(ctx context.Context, s *soloistEvents) {
 					}
 				}
 			}
-			if (kind == "options_changed" || kind == "playback_state") && s.optionsChanged != nil {
+			if raw, ok := ev["available_actions"]; ok {
+				s.setActionsLocked(raw)
+			}
+			if (kind == "options_changed" || kind == "playback_state" || !s.active || !s.loggedIn) && s.optionsChanged != nil {
 				close(s.optionsChanged)
 				s.optionsChanged = nil
 			}
-			var st string
-			json.Unmarshal(s.state["status"], &st)
-			s.playing.Store(st == "playing" && s.loggedIn && s.active)
+			s.playing.Store(s.loggedIn && s.active && s.playbackStatusLocked() == "playing")
 			s.mu.Unlock()
-			if kind == "track_changed" || kind == "context_changed" || kind == "device_changed" {
-				// Refresh action availability with the new context; query replies
-				// are playback_state, never command_result for a control.
-				if wsjson.Write(ctx, conn, map[string]string{"type": "command", "command": "get_state"}) != nil {
+			// One query in flight, plus at most one refresh for changes
+			// that arrived while its reply was in transit.
+			switch kind {
+			case "track_changed", "context_changed", "device_changed":
+				dirty = ev["available_actions"] == nil
+			case "playback_state":
+				requested = time.Time{}
+			case "auth_state":
+				dirty = false
+				requested = time.Time{}
+			}
+			if dirty && time.Since(requested) >= 3*time.Second {
+				dirty, requested = false, time.Now()
+				writeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				err := wsjson.Write(writeCtx, conn, map[string]string{"type": "command", "command": "get_state"})
+				cancel()
+				if err != nil {
 					break
 				}
 			}
 			a.signal()
 		}
-		conn.CloseNow()
 		s.mu.Lock()
-		if s.conn == conn {
-			s.conn = nil
-		}
-		s.playing.Store(false)
+		s.conn = nil
+		s.resetSessionLocked()
 		if s.pending != nil {
 			select {
 			case s.pending <- false:
@@ -253,6 +318,8 @@ func (a *app) soloistEventLoop(ctx context.Context, s *soloistEvents) {
 			}
 		}
 		s.mu.Unlock()
+		a.signal()
+		conn.CloseNow()
 		if !waitSoloist(ctx, time.Second) {
 			return
 		}
@@ -267,4 +334,46 @@ func waitSoloist(ctx context.Context, d time.Duration) bool {
 	case <-t.C:
 		return true
 	}
+}
+func (s *soloistEvents) resetSessionLocked() {
+	s.session++
+	s.ownerOK.Store(false)
+	s.playing.Store(false)
+	s.active, s.loggedIn, s.shuffleBlocked = false, false, false
+	s.playPending = false
+	clear(s.state)
+	if s.offlineSince.IsZero() {
+		s.offlineSince = time.Now()
+	}
+	if s.optionsChanged != nil {
+		close(s.optionsChanged)
+		s.optionsChanged = nil
+	}
+}
+
+// Authentication is reported on the websocket independently of app.mu.
+func (s *soloistEvents) loginReadyLocked() {
+	s.offlineSince = time.Time{}
+	s.cold = false
+	if s.loginReady != nil {
+		close(s.loginReady)
+		s.loginReady = nil
+	}
+}
+
+func (s *soloistEvents) login() (uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.session, s.loggedIn
+}
+
+// A cloud check may have finished after a disconnect or account switch.
+func (s *soloistEvents) verifyOwner(session uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if session != s.session || !s.loggedIn {
+		return false
+	}
+	s.ownerOK.Store(true)
+	return true
 }

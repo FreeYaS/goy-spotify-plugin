@@ -15,6 +15,8 @@ import (
 
 const pairingPort = "23957"
 const pairingRequired = "Аккаунт подключён. Привяжите проигрыватель на следующем шаге мастера Spotify."
+const librespotBindingFile = "playback-binding.json"
+const soloistBindingFile = "soloist-binding.json"
 
 type playbackBinding struct {
 	DeviceID string `json:"device_id,omitempty"`
@@ -24,9 +26,9 @@ type playbackBinding struct {
 
 func (a *app) bindingPath() string {
 	if a.useSoloist {
-		return filepath.Join(a.p.DataDir, "soloist-binding.json")
+		return filepath.Join(a.p.DataDir, soloistBindingFile)
 	}
-	return filepath.Join(a.p.DataDir, "playback-binding.json")
+	return filepath.Join(a.p.DataDir, librespotBindingFile)
 }
 func (a *app) credentialsPath() string {
 	return filepath.Join(a.p.DataDir, "connect", "credentials.json")
@@ -58,8 +60,15 @@ func (a *app) credentialsMatch(user string) bool {
 	return err == nil && json.Unmarshal(data, &c) == nil && c.Username == user && c.AuthType == 1 && c.AuthData != ""
 }
 func (a *app) pairingActive() bool { return !a.pairUntil.IsZero() && time.Now().Before(a.pairUntil) }
-func (a *app) clearBinding() error {
+func (a *app) clearBindingState() {
+	a.voice = voiceProfile{}
+	_ = os.Remove(a.recallPath())
+	a.dropLibrary(true)
+	a.dropTaste(true)
 	a.outputAllowed.Store(false)
+}
+func (a *app) clearBinding() error {
+	a.clearBindingState()
 	if err := os.Remove(a.bindingPath()); err != nil && !os.IsNotExist(err) {
 		return err
 	}

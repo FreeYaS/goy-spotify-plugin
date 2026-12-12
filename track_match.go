@@ -13,9 +13,8 @@ import (
 
 var errTrackUnclear = errors.New("Не удалось уверенно найти музыку. Уточните название песни или исполнителя; музыка не изменена.")
 
-// Initial queries come from the current utterance, never a dialog model's
-// proposed artist. Web-resolved spellings become new Spotify queries and are
-// not compared again to the original, potentially damaged ASR text.
+// Track searches start from speech. An explicit artist request may also use
+// a spelling grounded in that speech by normalizeRequest.
 func (a *app) resolveTrack(ctx context.Context, proposal, source string) (any, error) {
 	return a.resolveCatalog(ctx, proposal, source, false)
 }
@@ -25,6 +24,10 @@ func (a *app) resolveCatalog(ctx context.Context, proposal, source string, artis
 	if err != nil {
 		return nil, err
 	}
+	return catalogPlayback(chosen)
+}
+
+func catalogPlayback(chosen catalogChoice) (any, error) {
 	body, err := playURI(chosen.Item.URI)
 	if err == nil && chosen.Kind == "artist" {
 		body.(map[string]any)["expected_artist"] = chosen.Item.Name
@@ -36,6 +39,8 @@ type catalogChoice struct {
 	Item               item
 	Kind, Query, Route string
 	Score              float64
+	familiar           int
+	exactTitle         bool
 	Web                bool
 }
 type catalogSpelling struct {
@@ -48,26 +53,45 @@ type musicQueryMemory struct {
 	At     time.Time
 }
 
-// findCatalog is shared by read-only discovery and playback. All playable web
-// alternatives remain eligible: scores order candidates, never reject a pair.
-// Calls are serialized by app.mu; no dialog history or model-invented artist.
+// findCatalog is shared by read-only discovery and playback. Artist requests
+// never reuse previous results or broaden the search to tracks.
 func (a *app) findCatalog(ctx context.Context, proposal, source string, artistOnly bool) (catalogChoice, error) {
+	a.checkRejection()
 	raw := strings.TrimSpace(source)
 	if raw == "" {
 		raw = proposal
+	} else {
+		raw = correctionTarget(raw, artistOnly)
+		if raw == "" {
+			return catalogChoice{}, errTrackUnclear
+		}
+		source = raw
 	}
 	if len([]rune(raw)) > 400 {
 		return catalogChoice{}, errors.New("слишком длинный музыкальный запрос")
 	}
-	title, artist := trackRequest(raw)
+	// Keep punctuation in catalog names (AC/DC, P!nk). Do not reinterpret
+	// a rejected spelling as another artist via discovery or transliteration.
+	exactArtist := artistOnly && latinArtistName(raw)
+	title, artist := raw, ""
+	explicitArtist := false
+	if !exactArtist {
+		title, artist = trackRequest(raw)
+		if name, ok := namedArtist(title); ok && artist == "" && !explicitTrackRequest(raw) {
+			title, artistOnly, explicitArtist = name, true, true
+		}
+	}
 	if title == "" {
 		return catalogChoice{}, errTrackUnclear
 	}
 	full := strings.TrimSpace(title + " " + artist)
 	allowArtist := artistOnly || (artist == "" && !explicitTrackRequest(raw))
-	previous := a.clarification(full)
-	if artist != "" || artistOnly && previous.Choice.Kind != "artist" || !allowArtist && previous.Choice.Kind == "artist" {
-		previous = musicQueryMemory{}
+	var previous musicQueryMemory
+	if !artistOnly && artist == "" {
+		previous = a.clarification(full)
+		if !allowArtist && previous.Choice.Kind == "artist" {
+			previous = musicQueryMemory{}
+		}
 	}
 	cacheKey := fmt.Sprintf("%t:%t:%s:%s", artistOnly, allowArtist, full, previous.Query)
 	pool := []catalogChoice{}
@@ -108,19 +132,30 @@ func (a *app) findCatalog(ctx context.Context, proposal, source string, artistOn
 			if _, err := playURI(c.URI); err != nil {
 				return
 			}
-			if !web && kind == "artist" {
-				if _, ok := chooseArtist(title, []item{c}); !ok {
+			if exactArtist {
+				if !strings.EqualFold(title, strings.TrimSpace(c.Name)) {
+					return
+				}
+			} else if artistOnly || kind == "artist" && !strings.Contains(full, " ") {
+				// Web suggestions are not proof, especially for a single spoken name.
+				if artistScore(title, c.Name) < .85 {
+					return
+				}
+			} else if kind == "artist" {
+				match := title
+				if web {
+					match = query
+				}
+				if _, ok := chooseArtist(match, []item{c}); !ok {
 					return
 				}
 			}
-			if web && kind == "artist" && !artistOnly {
-				if _, ok := chooseArtist(query, []item{c}); !ok {
-					return
-				}
+			entry := catalogChoice{Item: c, Kind: kind, Query: query, Route: route, Web: web && !artistOnly}
+			if a.library != nil && kind == "track" && libraryKey(title) == libraryKey(c.Name) {
+				entry.familiar = a.library.familiarity(c.Artists)
 			}
-			entry := catalogChoice{Item: c, Kind: kind, Query: query, Route: route, Web: web}
 			if old, ok := seen[c.URI]; ok {
-				if web && !pool[old].Web {
+				if entry.Web && !pool[old].Web {
 					pool[old] = entry
 				}
 				return
@@ -144,9 +179,15 @@ func (a *app) findCatalog(ctx context.Context, proposal, source string, artistOn
 		if ctx.Err() != nil {
 			return catalogChoice{}, ctx.Err()
 		}
+		if a.rejectedChoice(source, chosen.Item.URI) {
+			return catalogChoice{}, errTrackUnclear
+		}
+		if artistOnly && margin < .05 && normalizeName(chosen.Item.Name) != normalizeName(title) {
+			return catalogChoice{}, errTrackUnclear
+		}
 		a.p.Log.Printf("spotify search selected %s: %s; uri=%s; search=%s; queries=%d; score=%.3f; margin=%.3f", chosen.Kind, trackDescription(chosen.Item), chosen.Item.URI, chosen.Route, count, chosen.Score, margin)
 		// Do not turn an ambiguous first guess into a self-reinforcing cache hit.
-		if margin >= .10 && cacheableCatalog(full, chosen.Item) || completeTrackMatch(title, artist, chosen.Item) {
+		if chosen.Route != "library" && chosen.Route != "taste" && chosen.Route != "recall" && !exactArtist && (margin >= .10 && cacheableCatalog(full, chosen.Item) || completeTrackMatch(title, artist, chosen.Item)) {
 			if a.catalogCache == nil || len(a.catalogCache) >= 32 {
 				a.catalogCache = map[string]catalogSpelling{}
 			}
@@ -166,7 +207,42 @@ func (a *app) findCatalog(ctx context.Context, proposal, source string, artistOn
 		a.queryHistory = recent
 		return chosen, nil
 	}
-	if cached, ok := a.catalogCache[cacheKey]; ok && time.Since(cached.At) < 15*time.Minute {
+	if learned, ok := a.recalled(source, artistOnly); ok {
+		return finish(learned, 1)
+	}
+	if allowArtist && !exactArtist && artist == "" && (a.library != nil || a.taste != nil) {
+		chosen, err := a.matchPersonalArtist(title, proposal, explicitArtist)
+		if err != nil {
+			return catalogChoice{}, err
+		}
+		if chosen.Kind != "" {
+			return finish(chosen, 1)
+		}
+	}
+	if a.library != nil {
+		var weights map[string]int
+		if a.taste != nil {
+			weights = a.taste.weights
+		}
+		chosen, err := a.library.lookupWeighted(title, artist, artistOnly, allowArtist, weights)
+		if err != nil {
+			return catalogChoice{}, err
+		}
+		if chosen.Item.URI != "" {
+			return finish(chosen, 1)
+		}
+	}
+	if a.taste != nil {
+		chosen, err := a.taste.lookup(title, artist, artistOnly, allowArtist)
+		if err != nil {
+			return catalogChoice{}, err
+		}
+		if chosen.Item.URI != "" {
+			chosen.Route = "taste"
+			return finish(chosen, 1)
+		}
+	}
+	if cached, ok := a.catalogCache[cacheKey]; !exactArtist && ok && time.Since(cached.At) < 15*time.Minute {
 		if err := search(cached.Query, "cache", true); err != nil {
 			return catalogChoice{}, err
 		}
@@ -177,8 +253,20 @@ func (a *app) findCatalog(ctx context.Context, proposal, source string, artistOn
 	if err := search(full, "spotify", false); err != nil {
 		return catalogChoice{}, err
 	}
+	if exactArtist {
+		if len(pool) == 0 {
+			return catalogChoice{}, errTrackUnclear
+		}
+		// All remaining names match exactly. Preserve Spotify's ordering.
+		pool[0].Score = 1
+		margin := 1.0
+		if len(pool) > 1 {
+			margin = 0
+		}
+		return finish(pool[0], margin)
+	}
 	if chosen, margin, ok := rankCatalog(title, artist, pool, previous); ok && previous.Query == "" {
-		if chosen.Kind == "track" && completeTrackMatch(title, artist, chosen.Item) || chosen.Kind == "artist" && nameScore(title, chosen.Item.Name) >= .85 {
+		if chosen.Kind == "track" && completeTrackMatch(title, artist, chosen.Item) || chosen.Kind == "artist" && chosen.Score >= .85 {
 			return finish(chosen, margin)
 		}
 	}
@@ -207,7 +295,7 @@ func (a *app) findCatalog(ctx context.Context, proposal, source string, artistOn
 		}
 	}
 	if chosen, margin, ok := rankCatalog(title, artist, pool, previous); ok && previous.Query == "" {
-		if chosen.Kind == "track" && completeTrackMatch(title, artist, chosen.Item) || chosen.Kind == "artist" && nameScore(title, chosen.Item.Name) >= .85 {
+		if chosen.Kind == "track" && completeTrackMatch(title, artist, chosen.Item) || chosen.Kind == "artist" && chosen.Score >= .85 {
 			return finish(chosen, margin)
 		}
 	}
@@ -266,17 +354,14 @@ func (a *app) findCatalog(ctx context.Context, proposal, source string, artistOn
 	return catalogChoice{}, errTrackUnclear
 }
 
-// Confidence routes uncertain results to web; it never rejects a playable
-// fallback. Partial titles alone must not outrank the rest of the utterance.
+// Exact title and credit can resolve a recording without a discovery round.
 func completeTrackMatch(title, artist string, c item) bool {
 	title = withoutTypeWords(title)
 	if artist != "" {
-		for _, ar := range c.Artists {
-			if titleScore(title, baseTitle(c.Name)) >= .88 && nameScore(artist, ar.Name) >= .9 {
-				return true
-			}
-		}
-		return false
+		return matchesCredit(artist, c.Artists) && recordingMatches(title, c)
+	}
+	if by := adjacentCredit(libraryKey(title), c.Name); by != "" {
+		return matchesCredit(by, c.Artists)
 	}
 	if titleScore(title, baseTitle(c.Name)) >= .88 {
 		return true
@@ -302,29 +387,43 @@ func explicitTrackRequest(raw string) bool {
 	return false
 }
 
+// Some ASR transcripts end the imperative at «включ». Match whole
+// words only, so a similarly spelled name keeps its first word.
+func playbackVerb(word string) bool {
+	switch word {
+	case "включ", "включи", "включай", "включить", "включу", "включите", "поставь", "поставить":
+		return true
+	}
+	return false
+}
+
 // Strip grammatical scaffolding at phrase boundaries. Quoted musical names
 // are data and retain words such as "Песня" or "Ты знаешь" verbatim.
 func trackRequest(raw string) (string, string) {
 	quoted := false
+	suffixWords := 0
+	split := func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '\'' }
 	for _, pair := range [][2]string{{"«", "»"}, {"\"", "\""}, {"“", "”"}} {
 		if i := strings.Index(raw, pair[0]); i >= 0 {
 			if j := strings.Index(raw[i+len(pair[0]):], pair[1]); j >= 0 {
 				prefix, _ := trackRequest(raw[:i])
-				if typeWord(prefix) || prefix == "алиса" || prefix == "пожалуйста" || prefix == "включи" || prefix == "поставь" || prefix == "включите" || prefix == "включить" || prefix == "поставить" {
+				if typeWord(prefix) || prefix == "алиса" || prefix == "пожалуйста" || playbackVerb(prefix) {
 					prefix = ""
 				}
 				end := i + len(pair[0]) + j
 				suffix := strings.Trim(strings.TrimSpace(raw[end+len(pair[1]):]), ".,!?")
+
 				if suffix == "пожалуйста" {
 					suffix = ""
 				}
+				suffixWords = len(strings.FieldsFunc(suffix, split))
 				raw = strings.TrimSpace(prefix + " " + raw[i+len(pair[0]):end] + " " + suffix)
 				quoted = true
 				break
 			}
 		}
 	}
-	words := strings.FieldsFunc(strings.ToLower(raw), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '\'' })
+	words := strings.FieldsFunc(strings.ToLower(raw), split)
 	if !quoted {
 		polite := func(w string) bool {
 			return w == "алиса" || w == "пожалуйста" || w == "хорошо" || w == "скажи" || w == "слушай"
@@ -338,8 +437,7 @@ func trackRequest(raw string) (string, string) {
 		if len(words) > 1 && words[0] == "знаешь" && typeWord(words[1]) {
 			words = words[1:]
 		}
-		commands := map[string]bool{"включи": true, "включить": true, "включу": true, "включите": true, "поставь": true, "поставить": true}
-		command := len(words) > 1 && commands[words[0]]
+		command := len(words) > 1 && playbackVerb(words[0])
 		if len(words) >= 3 && !command && words[1] != "группы" && words[1] != "исполнителя" && nameScore(words[0], "включи") >= .5 {
 			command = true
 		}
@@ -363,8 +461,37 @@ func trackRequest(raw string) (string, string) {
 			words = words[:len(words)-1]
 		}
 	}
+	// A follow-up question is for the dialog, not part of the recording.
 	for i, w := range words {
-		if i > 0 && (w == "группы" || w == "исполнителя" || w == "исполнительницы") {
+		if i == 0 || i+1 == len(words) || quoted && i < len(words)-suffixWords {
+			continue
+		}
+		switch w {
+		case "скажи", "расскажи", "назови", "покажи", "объясни", "уточни":
+			if i > 1 && words[i-1] == "и" {
+				i--
+			}
+			if quoted {
+				suffixWords -= len(words) - i
+			}
+			words = words[:i]
+		default:
+			continue
+		}
+		break
+	}
+	for i, w := range words {
+		if quoted && i < len(words)-suffixWords {
+			continue
+		}
+		by := w == "от" && i+1 < len(words)
+		if by {
+			switch words[0] {
+			case "альбом", "плейлист", "группу", "исполнителя":
+				by = false
+			}
+		}
+		if i > 0 && (by || w == "группы" || w == "исполнителя" || w == "исполнительницы") {
 			return strings.Join(words[:i], " "), strings.Join(words[i+1:], " ")
 		}
 	}
@@ -422,7 +549,34 @@ func relatedTitle(query, candidate string) bool {
 	return false
 }
 
+// Only strip edition metadata, never a generic dash or a requested remix.
+func editionTitle(s string) string {
+	i := strings.LastIndex(s, " - ")
+	if i <= 0 {
+		return s
+	}
+	label := libraryKey(s[i+3:])
+	words := strings.Fields(label)
+	if len(words) == 2 || len(words) == 3 {
+		year := func(w string) bool { return len(w) == 4 && strings.Trim(w, "0123456789") == "" }
+		if year(words[0]) {
+			words = words[1:]
+		} else if year(words[len(words)-1]) {
+			words = words[:len(words)-1]
+		}
+	}
+	switch strings.Join(words, " ") {
+	case "remaster", "remastered", "deluxe edition":
+		return s[:i]
+	case "mix":
+		if strings.HasSuffix(label, " mix") {
+			return s[:i]
+		}
+	}
+	return s
+}
 func baseTitle(s string) string {
+	s = editionTitle(s)
 	if i := strings.IndexAny(s, "(["); i > 0 {
 		return strings.TrimSpace(s[:i])
 	}
@@ -446,8 +600,11 @@ func normalizeName(s string) string {
 	}
 	return b.String()
 }
+
+var soundPairs = strings.NewReplacer("ph", "f", "sh", "s", "ch", "s", "zh", "s", "th", "t", "ck", "k")
+
 func consonants(s string) string {
-	s = strings.NewReplacer("ph", "f", "sh", "s", "ch", "s", "zh", "s", "th", "t", "ck", "k").Replace(s)
+	s = soundPairs.Replace(s)
 	var b strings.Builder
 	var previous rune
 	for _, r := range s {
@@ -522,8 +679,74 @@ func trackDescription(c item) string {
 	return fmt.Sprintf("%s — %s", c.Name, strings.Join(names, ", "))
 }
 
+// Keep song titles literal. For artists a leading English article is often
+// unspoken, and the same consonants can have different vowel spellings.
+func artistScore(a, b string) float64 {
+	a, b = strings.ToLower(strings.TrimSpace(a)), strings.ToLower(strings.TrimSpace(b))
+	if a == b {
+		return nameScore(a, b)
+	}
+	a, b = strings.TrimPrefix(a, "the "), strings.TrimPrefix(b, "the ")
+	// Prefer the exact catalog spelling over a variant without the article.
+	score := math.Min(.97, nameScore(a, b))
+	if score >= .97 || containsCyrillic(a) == containsCyrillic(b) {
+		return score
+	}
+	// Apply the same full-name check to Spotify results as to saved artists.
+	// A web hint alone still cannot lower the acceptance threshold.
+	spoken, original := a, b
+	if containsCyrillic(b) {
+		spoken, original = b, a
+	}
+	heard := normalizeName(spoken)
+	for _, key := range artistPronunciations(libraryKey(original)) {
+		if heard == key {
+			return .97
+		}
+	}
+	x, y := normalizeName(a), normalizeName(b)
+	if key := consonants(x); len(key) >= 4 && key == consonants(y) && similarity(x, y) >= .4 {
+		return .97
+	}
+	return score
+}
+
+// An original spelling is a name, not a model-provided URI or a search filter.
+func latinArtistName(s string) bool {
+	return !strings.Contains(s, ":") && !containsCyrillic(s) && strings.ContainsFunc(s, func(r rune) bool { return unicode.Is(unicode.Latin, r) })
+}
+
+// Across scripts, vowels, digraphs and glides are poor spelling evidence.
+// Compare liquids, nasals and bilabial stops to catch unrelated proposals.
+// This only admits a lookup; Spotify must return the exact original name.
+func artistAnchors(sounds string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case 'l', 'r', 'm', 'n', 'p': // consonants folds b into p
+			return r
+		}
+		return -1
+	}, sounds)
+}
+
+func closeArtistSpeech(spoken, proposal string) bool {
+	heard := normalizeName(spoken)
+	if len(heard) < 8 || len(heard) > 64 {
+		return false
+	}
+	for _, key := range artistPronunciations(libraryKey(proposal)) {
+		if len(key) >= 8 && len(key) <= 64 && key[:4] == heard[:4] && strings.HasSuffix(heard, key[len(key)-3:]) && similarity(heard, key) >= .8 {
+			return true
+		}
+	}
+	return false
+}
+
 func groundedArtist(source, proposal string) bool {
 	raw, _ := trackRequest(source)
+	if name, ok := namedArtist(raw); ok {
+		raw = name
+	}
 	words := strings.Fields(raw)
 	nouns := map[string]bool{"исполнителя": true, "исполнитель": true, "группу": true, "группа": true, "артиста": true, "музыку": true, "музыка": true, "песни": true}
 	for len(words) > 0 && nouns[words[0]] {
@@ -532,7 +755,21 @@ func groundedArtist(source, proposal string) bool {
 	for len(words) > 0 && nouns[words[len(words)-1]] {
 		words = words[:len(words)-1]
 	}
-	return nameScore(strings.Join(words, " "), proposal) >= .73
+	spoken := strings.Join(words, " ")
+	if containsCyrillic(spoken) && latinArtistName(proposal) {
+		name := normalizeName(proposal)
+		heard, spelled := consonants(normalizeName(spoken)), consonants(name)
+		key := artistAnchors(heard)
+		// With no anchors on either side, use the full consonant pattern.
+		// This is evidence for an exact catalog lookup, never for a fuzzy hit.
+		if key == artistAnchors(spelled) && (key != "" || similarity(heard, spelled) >= .5) {
+			return true
+		}
+		if key == "" && len(words) > 1 && len(words) == len([]rune(name)) && proposal == strings.ToUpper(proposal) {
+			return true
+		}
+	}
+	return artistScore(spoken, proposal) >= .73
 }
 
 func groundedArtistEvidence(source, proposal, current string) bool {

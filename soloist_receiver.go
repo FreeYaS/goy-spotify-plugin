@@ -61,6 +61,32 @@ func (a *app) stopSoloist() {
 	<-r.done
 	a.soloist = nil
 }
+
+// A first offline boot can miss the network entirely. Recycle that one
+// receiver sooner; preserve normal reconnect grace and exponential backoff.
+func (s *soloistEvents) loginGraceLocked() time.Duration {
+	if s.cold {
+		return 12 * time.Second
+	}
+	return 45 * time.Second
+}
+
+// Reuse run's timer. Never restart a healthy but inactive Connect device.
+func (s *soloistEvents) nextCheck(idle time.Duration) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loggedIn || s.offlineSince.IsZero() {
+		return idle
+	}
+	return min(idle, max(time.Second, s.loginGraceLocked()-time.Since(s.offlineSince)))
+}
+
+func (a *app) retrySoloist() {
+	a.soloistBackoff = min(2*time.Minute, max(5*time.Second, 2*a.soloistBackoff))
+	a.receiverRetryAt = time.Now().Add(a.soloistBackoff)
+	a.signal()
+}
+
 func (a *app) ensureSoloist(ctx context.Context) error {
 	if a.soloist != nil {
 		select {
@@ -71,25 +97,48 @@ func (a *app) ensureSoloist(ctx context.Context) error {
 				a.installSoloist()
 				return errors.New("Сборка Soloist истекла. Скачиваем обновление; привязка будет сохранена.")
 			}
-			a.receiverRetryAt = time.Now().Add(20 * time.Second)
-			return errors.New("Soloist остановился. Восстановление через 20 секунд.")
+			a.retrySoloist()
+			return errDeviceConnecting
 		default:
+			s := &a.soloist.events
+			s.mu.Lock()
+			logged, offline, grace := s.loggedIn, s.offlineSince, s.loginGraceLocked()
+			s.mu.Unlock()
+			if logged {
+				a.soloistBackoff = 0
+			} else if !offline.IsZero() && time.Since(offline) >= grace && !a.pairingActive() && a.binding().User != "" {
+				// Soloist can stay alive indefinitely after an offline boot.
+				a.stopSoloist()
+				a.retrySoloist()
+				return errDeviceConnecting
+			}
 			return nil
 		}
 	}
+	if time.Now().Before(a.receiverRetryAt) {
+		return errDeviceConnecting
+	}
+	a.receiverRetryAt = time.Time{}
 	if !a.soloistInstalled() {
 		return errors.New("Установите Soloist на шаге «Плеер» мастера.")
 	}
 	if a.soloistKey == "" {
 		return errors.New("Добавьте личный API-ключ Soloist в мастере.")
 	}
-	if !a.receiverRetryAt.IsZero() && time.Now().Before(a.receiverRetryAt) {
-		return errors.New("Soloist восстанавливает подключение.")
-	}
 	bound := a.binding()
 	if bound.User == "" && !a.pairingActive() {
 		return errors.New(pairingRequired)
 	}
+	if err := a.startSoloist(ctx, bound); err != nil {
+		if a.ctx.Err() == nil {
+			a.retrySoloist()
+		}
+		return err
+	}
+	return nil
+}
+
+func (a *app) startSoloist(ctx context.Context, bound playbackBinding) error {
 	root := a.soloistRuntime()
 	data := a.soloistData()
 	run := filepath.Join(a.p.DataDir, "soloist-run")
@@ -142,6 +191,7 @@ func (a *app) ensureSoloist(ctx context.Context) error {
 	}
 	// Environment is scoped to these children; the core and firmware keep their loader.
 	env := []string{"HOME=" + data, "XDG_RUNTIME_DIR=" + run, "PULSE_RUNTIME_PATH=" + run, "PULSE_STATE_PATH=" + run, "PULSE_SERVER=unix:" + filepath.Join(run, "pulse.sock")}
+	_ = os.Remove(filepath.Join(run, "pulse.sock"))
 	r.pulse = runtimeCommand(ctxLife, root, "pulseaudio", "-n", "-F", filepath.Join(run, "pulse.pa"), "--daemonize=no", "--exit-idle-time=-1", "--use-pid-file=no", "--disable-shm", "--log-level=error")
 	r.pulse.Env = append(r.pulse.Env, env...)
 	r.pulse.Stdout = io.Discard
@@ -160,7 +210,7 @@ func (a *app) ensureSoloist(ctx context.Context) error {
 	if _, err = os.Stat(filepath.Join(run, "pulse.sock")); err != nil {
 		return fail(errors.New("Аудиовывод Soloist не готов."))
 	}
-	if err = a.p.MediaUpdate(ctx, goyplugin.MediaState{Player: "spotify", Name: "Spotify", State: goyplugin.MediaStopped, Can: a.mediaCapabilities()}); err != nil {
+	if err = a.p.MediaUpdate(ctx, goyplugin.MediaState{Player: "spotify", Name: "Spotify", State: goyplugin.MediaStopped, Can: a.mediaCapabilities(), Pending: a.last.Pending}); err != nil {
 		return fail(err)
 	}
 	r.stream, err = a.p.MusicStream(ctx, "spotify", 44100, 2)
@@ -192,6 +242,8 @@ func (a *app) ensureSoloist(ctx context.Context) error {
 	if err = r.player.Start(); err != nil {
 		return fail(errors.New("Не удалось запустить Soloist."))
 	}
+	r.events.offlineSince = time.Now()
+	r.events.cold = bound.User != "" && a.soloistBackoff == 0
 	a.soloist = r
 	a.startSoloistPairProxy(r)
 	a.outputAllowed.Store(bound.User != "")
@@ -220,10 +272,16 @@ func (a *app) ensureSoloist(ctx context.Context) error {
 	go func() { defer wg.Done(); a.soloistEventLoop(ctxLife, &r.events) }()
 	go func() {
 		defer wg.Done()
+		defer cancel() // A broken PCM stream also needs a fresh receiver.
 		buf := make([]byte, 3528)
 		writer := audioActivity{Writer: r.stream, app: a}
 		for {
 			n, e := r.fifo.Read(buf)
+			// Go normally parks the reader in netpoll on Linux. A system
+			// without pollable FIFOs may instead return a transient EAGAIN.
+			if errors.Is(e, syscall.EAGAIN) && waitSoloist(ctxLife, 20*time.Millisecond) {
+				continue
+			}
 			if e != nil {
 				return
 			}
@@ -234,7 +292,7 @@ func (a *app) ensureSoloist(ctx context.Context) error {
 			}
 		}
 	}()
-	go func() { wg.Wait(); close(r.done) }()
+	go func() { wg.Wait(); close(r.done); a.signal() }()
 	return nil
 }
 func (a *app) soloistInfo(ctx context.Context) (string, string, error) {
@@ -304,22 +362,22 @@ func (a *app) soloistInfo(ctx context.Context) (string, string, error) {
 
 // restoreSoloistOwner resumes a saved Connect binding without loading music.
 // Both the panel wizard and player commands use the same ownership gate.
-func (a *app) restoreSoloistOwner(ctx context.Context) error {
+func (a *app) restoreSoloistOwner(ctx context.Context, allowTransfer bool) error {
 	s := &a.soloist.events
 	if !s.ownerOK.Load() {
 		bound := a.binding()
 		if bound.User == "" {
 			return errors.New(pairingRequired)
 		}
-		logged, _, _ := s.snapshot()
+		session, logged := s.login()
 		if !logged {
 			return errors.New("Soloist ещё восстанавливает вход. Повторите через несколько секунд.")
 		}
-		_, id, err := a.soloistInfo(ctx)
+		user, id, err := a.soloistInfo(ctx)
 		if err != nil {
 			return err
 		}
-		if id != bound.DeviceID {
+		if id != bound.DeviceID || (user != "" && user != bound.User) {
 			return errors.New(pairingRequired)
 		}
 		for i := 0; i < 10; i++ {
@@ -351,27 +409,58 @@ func (a *app) restoreSoloistOwner(ctx context.Context) error {
 				}
 			}
 		}
-		// Output stays closed until the account confirms the exact native UUID.
-		for i := 0; i < 24; i++ {
+		// Keep the fast path for normal Connect propagation. On explicit play
+		// or setup only, allow two slower reads before giving up. Never retry
+		// the playback command or treat an activation ACK as ownership proof.
+		const fastReads = 8
+		reads := fastReads
+		if allowTransfer {
+			reads += 2
+		}
+		emptyReads := 0
+		transferred := false
+		for i := 0; i < reads; i++ {
+			if i > 0 {
+				delay := 250 * time.Millisecond
+				if i >= fastReads {
+					delay = time.Duration(i-fastReads+1) * time.Second
+				}
+				if !waitSoloist(ctx, delay) {
+					return ctx.Err()
+				}
+			}
+			if seq, logged := s.login(); seq != session || !logged {
+				return errDeviceConnecting
+			}
 			var current playback
 			if err = a.request(ctx, "GET", "/me/player", nil, &current); err != nil {
 				var upstream *spotifyHTTPError
 				if !errors.As(err, &upstream) || upstream.status < 500 || upstream.status > 599 {
 					return err
 				}
-				if !waitSoloist(ctx, 250*time.Millisecond) {
-					return ctx.Err()
-				}
 				continue
 			}
 			_, active, _ := s.snapshot()
-			if current.Device.ID == id && active {
-				s.ownerOK.Store(true)
+			confirmed := current.Device.ID == id
+			if allowTransfer && active && current.Device.ID == "" && !current.Playing {
+				emptyReads++
+				// An idle account may keep returning 204 even after the
+				// device list catches up. Transfer at most once, then read only.
+				if emptyReads == 2 || emptyReads == 4 || i == reads-1 {
+					var didTransfer bool
+					confirmed, didTransfer, err = a.recoverIdlePlayer(ctx, bound, session, !transferred && i < reads-1)
+					if err != nil {
+						return err
+					}
+					transferred = transferred || didTransfer
+				}
+			}
+			if confirmed && active {
+				if !s.verifyOwner(session) {
+					return errDeviceConnecting
+				}
 				a.outputAllowed.Store(true)
 				break
-			}
-			if !waitSoloist(ctx, 250*time.Millisecond) {
-				return ctx.Err()
 			}
 		}
 		if !s.ownerOK.Load() {
@@ -381,8 +470,85 @@ func (a *app) restoreSoloistOwner(ctx context.Context) error {
 	return nil
 }
 
+// recoverIdlePlayer runs only on explicit playback or setup. Never take
+// playback from a different device, or treat a successful PUT as proof.
+func (a *app) recoverIdlePlayer(ctx context.Context, bound playbackBinding, session uint64, transfer bool) (confirmed, transferred bool, err error) {
+	var profile struct {
+		ID string `json:"id"`
+	}
+	if err := a.request(ctx, "GET", "/me", nil, &profile); err != nil {
+		return false, false, err
+	}
+	if profile.ID != bound.User {
+		return false, false, errors.New("В Spotify выбран другой аккаунт. Проверьте привязку колонки.")
+	}
+	devices, err := a.devices(ctx)
+	if err != nil {
+		return false, false, err
+	}
+	var target connectDevice
+	for _, dev := range devices {
+		if dev.ID == bound.DeviceID {
+			target = dev
+		} else if dev.Active {
+			return false, false, errDeviceConnecting
+		}
+	}
+	if seq, logged := a.soloist.events.login(); !logged || seq != session {
+		return false, false, errDeviceConnecting
+	}
+	if target.ID == "" {
+		return false, false, nil
+	}
+	if target.Name != bound.Device || target.Restricted {
+		return false, false, errDeviceConnecting
+	}
+	if target.Active || !transfer {
+		return target.Active, false, nil
+	}
+	err = a.request(ctx, "PUT", "/me/player", map[string]any{"device_ids": []string{target.ID}, "play": false}, nil)
+	return false, true, err
+}
+
+// Wait only before dispatch, never replay a command that might have run.
+// A newer command cancels this operation through its existing context.
+func (a *app) waitPlaybackLogin(ctx context.Context) error {
+	r := a.soloist
+	s := &r.events
+	s.mu.Lock()
+	if s.loggedIn || s.ownerOK.Load() {
+		s.mu.Unlock()
+		return ctx.Err()
+	}
+	if s.loginReady == nil {
+		s.loginReady = make(chan struct{})
+	}
+	ready := s.loginReady
+	s.mu.Unlock()
+	if a.binding().User == "" {
+		return errors.New(pairingRequired)
+	}
+	timer := time.NewTimer(6 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-r.done:
+		return errDeviceConnecting
+	case <-timer.C: // restoreSoloistOwner rechecks state and reports the login error
+	case <-ready:
+	}
+	return ctx.Err()
+}
+
 func (a *app) soloistCommand(ctx context.Context, c nativeCommand) error {
-	if err := a.restoreSoloistOwner(ctx); err != nil {
+	playback := c.Action == "play" || c.Action == "resume"
+	if playback {
+		if err := a.waitPlaybackLogin(ctx); err != nil {
+			return err
+		}
+	}
+	if err := a.restoreSoloistOwner(ctx, playback); err != nil {
 		return err
 	}
 	s := &a.soloist.events
@@ -414,7 +580,7 @@ func (a *app) soloistCommand(ctx context.Context, c nativeCommand) error {
 		// of appending each result to the user's manual queue. Spotify keeps
 		// separately queued user tracks when changing contexts.
 		s.mu.Lock()
-		id := s.deviceID
+		id, session := s.deviceID, s.session
 		s.mu.Unlock()
 		if id == "" {
 			return errors.New("Soloist ещё регистрирует устройство.")
@@ -427,7 +593,15 @@ func (a *app) soloistCommand(ctx context.Context, c nativeCommand) error {
 			body["offset"] = map[string]int{"position": 0}
 			body["position_ms"] = 0
 		}
-		return a.loadSoloistQueue(ctx, id, body)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := a.loadSoloistQueue(ctx, id, body)
+		if err == nil || ctx.Err() != nil {
+			// Cancellation may arrive after Spotify received the load.
+			s.markPlayPending(session)
+		}
+		return err
 	}
 	action := map[string]string{"resume": "play", "stop": "pause", "next": "skip_next", "previous": "skip_prev"}[c.Action]
 	if action == "" {

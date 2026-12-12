@@ -20,13 +20,11 @@ import (
 var capabilities = []string{"play", "pause", "resume", "next", "previous", "stop", "like", "unlike", "seek"}
 
 type item struct {
-	URI      string `json:"uri"`
-	Name     string `json:"name"`
-	Duration int    `json:"duration_ms"`
-	Artists  []struct {
-		Name string `json:"name"`
-	} `json:"artists"`
-	Album struct {
+	URI      string   `json:"uri"`
+	Name     string   `json:"name"`
+	Duration int      `json:"duration_ms"`
+	Artists  []credit `json:"artists"`
+	Album    struct {
 		Name   string `json:"name"`
 		Images []struct {
 			URL string `json:"url"`
@@ -84,6 +82,17 @@ func (e *spotifyHTTPError) Error() string {
 	return fmt.Sprintf("Spotify вернул ошибку %d (%s)", e.status, e.operation)
 }
 
+func (a *app) apiRequest(ctx context.Context, method, path string, data []byte, access string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, a.apiURL+path, bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+access)
+	if a.proxyEnabled {
+		req.Header.Set("X-Spotify-Proxy-Key", a.proxyKey)
+	}
+	return req, nil
+}
 func (a *app) request(ctx context.Context, method, path string, body, out any) error {
 	if a.settingsError != "" {
 		return errors.New(a.settingsError)
@@ -103,13 +112,9 @@ func (a *app) request(ctx context.Context, method, path string, body, out any) e
 				return err
 			}
 		}
-		req, err := http.NewRequestWithContext(ctx, method, a.apiURL+path, bytes.NewReader(data))
+		req, err := a.apiRequest(ctx, method, path, data, access)
 		if err != nil {
 			return err
-		}
-		req.Header.Set("Authorization", "Bearer "+access)
-		if a.proxyEnabled {
-			req.Header.Set("X-Spotify-Proxy-Key", a.proxyKey)
 		}
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
@@ -174,31 +179,42 @@ func (a *app) request(ctx context.Context, method, path string, body, out any) e
 
 var errDeviceConnecting = errors.New("Колонка ещё подключается к Spotify Connect. Повторите через несколько секунд.")
 
-func (a *app) localDevice(ctx context.Context) (string, error) {
+type connectDevice struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Active     bool   `json:"is_active"`
+	Restricted bool   `json:"is_restricted"`
+}
+
+func (a *app) devices(ctx context.Context) ([]connectDevice, error) {
 	var d struct {
-		Devices []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"devices"`
+		Devices []connectDevice `json:"devices"`
 	}
-	if err := a.request(ctx, "GET", "/me/player/devices", nil, &d); err != nil {
+	err := a.request(ctx, "GET", "/me/player/devices", nil, &d)
+	return d.Devices, err
+}
+
+func (a *app) localDevice(ctx context.Context) (string, error) {
+	devices, err := a.devices(ctx)
+	if err != nil {
 		return "", err
 	}
-	for _, dev := range d.Devices {
-		if a.useSoloist && a.soloist != nil {
-			a.soloist.events.mu.Lock()
-			id := a.soloist.events.deviceID
-			a.soloist.events.mu.Unlock()
-			if id != "" && dev.ID != id {
-				continue
-			}
-		}
-		if dev.Name == a.deviceName() && dev.ID != "" {
+	var id string
+	if a.useSoloist && a.soloist != nil {
+		s := &a.soloist.events
+		s.mu.Lock()
+		id = s.deviceID
+		s.mu.Unlock()
+	}
+	name := a.deviceName()
+	for _, dev := range devices {
+		if dev.ID != "" && (id == "" || dev.ID == id) && dev.Name == name {
 			return dev.ID, nil
 		}
 	}
 	return "", errDeviceConnecting
 }
+
 func (a *app) syncPlayback(ctx context.Context) error {
 	var p playback
 	if a.useSoloist {
@@ -206,12 +222,12 @@ func (a *app) syncPlayback(ctx context.Context) error {
 			return nil
 		}
 		_, _, p = a.soloist.events.snapshot()
-		p.Device.Name = a.deviceName()
 	} else if err := a.request(ctx, "GET", "/me/player", nil, &p); err != nil {
 		return err
 	}
 	state := goyplugin.MediaState{Player: "spotify", Name: "Spotify", State: goyplugin.MediaStopped, Can: a.mediaCapabilities(), Error: a.last.Error}
-	if p.Device.Name == a.deviceName() && p.Item.URI != "" {
+	// Soloist reports the local receiver; only Web API snapshots need a name check.
+	if p.Item.URI != "" && (a.useSoloist || p.Device.Name == a.deviceName()) {
 		state.Shuffle = p.Shuffle
 		state.State = goyplugin.MediaPaused
 		if p.Playing {
@@ -239,6 +255,12 @@ func (a *app) syncPlayback(ctx context.Context) error {
 		return err
 	}
 	a.last = state
+	if state.Track.URI != "" {
+		a.voiceProgress(p, time.Now())
+	} else {
+		a.voice.play = nil
+	}
+	a.setArtwork(state.Track.Image)
 	return nil
 }
 
@@ -318,26 +340,125 @@ func (a *app) reportOperation(ctx context.Context, pending bool, message string)
 		a.last = state
 	}
 }
+
+// Consume a search result once, only on the immediately following voice turn.
+// A bare verb is not a title. Do not query the catalogue or learn the verb.
+func (a *app) prepareCommand(c goyplugin.MediaCommand) (goyplugin.MediaCommand, catalogChoice, error) {
+	at := a.searchAt
+	a.searchAt = time.Time{}
+	if c.Action == "play" && c.Source != "" {
+		switch libraryKey(c.Source) {
+		case "включи", "поставь", "включай", "да включи", "включи пожалуйста":
+			a.heardMu.Lock()
+			turn := a.heardTurn
+			a.heardMu.Unlock()
+			last := a.queryMemory
+			choice := last.Choice
+			q := strings.TrimSpace(c.Query)
+			fresh := !at.IsZero() && at.Equal(last.At) && time.Since(at) <= 45*time.Second
+			nextTurn := a.searchTurn != 0 && turn == a.searchTurn+1
+			matches := q == "" || q == choice.Item.URI || libraryKey(q) == libraryKey(choice.Item.Name) || libraryKey(q) == libraryKey(last.Query)
+			if !fresh || !nextTurn || !matches || strings.Contains(c.Source, "?") || choice.Item.URI == "" || (c.Kind != "" && c.Kind != choice.Kind) {
+				return c, catalogChoice{}, errTrackUnclear
+			}
+			c.Source, c.Kind, c.Query = "", choice.Kind, choice.Item.Name
+			return c, choice, nil
+		}
+	}
+	c, err := a.musicRequest(c)
+	var chosen catalogChoice
+	if err == nil && c.Action == "play" && (c.Kind == "" || c.Kind == "artist" || c.Kind == "track") {
+		chosen, _ = a.recalled(c.Source, false)
+	}
+	return c, chosen, err
+}
+
 func (a *app) commandLocked(ctx context.Context, c goyplugin.MediaCommand) error {
+	if a.agentEnabled {
+		a.checkRejection()
+	}
+	if c.Action == "stop" && a.useSoloist {
+		// A cancelled login wait needs no receiver startup or recovery.
+		if a.soloist == nil || !a.soloist.events.needsPause() {
+			return nil
+		}
+	}
 	if c.Action == "resume" && a.last.Track.URI == "" {
 		c.Action = "play"
 		c.Kind = "favorites"
 		c.Query = ""
 	}
-	var normalizeErr error
-	c, normalizeErr = normalizeRequest(c, a.last.Track.Artist)
-	if normalizeErr != nil {
-		return normalizeErr
-	}
-	if c.Action == "play" && c.Kind == "artist" && c.Source != "" && !explicitTrackRequest(c.Source) && !groundedArtistEvidence(c.Source, c.Query, a.last.Track.Artist) {
-		return errors.New("Исполнитель не подтверждён исходной фразой. Уточните имя группы или исполнителя; музыка не изменена.")
+	var learned catalogChoice
+	var correctedKey string
+	if c.Kind == "result" {
+		if c.Action != "play" {
+			return errors.New("результат поиска только для play")
+		}
+		var err error
+		learned, err = a.selectedChoice(c.Query)
+		if err != nil {
+			return err
+		}
+		c.Source = ""
+	} else if c.Source != "" {
+		// Legacy hosts pass the utterance. Agent requests have typed arguments.
+		a.checkRejection()
+		if c.Source != "" && rejection(c.Source) {
+			a.rejectPlay(time.Now())
+			if c.Action == "play" {
+				return errTrackUnclear
+			}
+		}
+		if c.Action == "play" {
+			var err error
+			c.Source, correctedKey, err = a.correction(c.Source, c.Query, time.Now())
+			if err != nil {
+				return err
+			}
+			if correctedKey != "" {
+				a.rejectPlay(time.Now())
+			}
+		}
+		var normalizeErr error
+		c, learned, normalizeErr = a.prepareCommand(c)
+		if normalizeErr != nil {
+			return normalizeErr
+		}
+		if learned.Kind == "" && c.Action == "play" && c.Kind == "artist" && c.Source != "" && !explicitTrackRequest(c.Source) && !groundedArtistEvidence(c.Source, c.Query, a.last.Track.Artist) {
+			// Only the saved URI can back a damaged pronunciation, not a new
+			// catalog search for a spelling suggested by the model.
+			title, _ := trackRequest(c.Source)
+			if name, ok := namedArtist(title); ok {
+				learned, normalizeErr = a.matchPersonalArtist(name, c.Query, true)
+				if normalizeErr != nil {
+					return normalizeErr
+				}
+			}
+			if learned.Kind == "" {
+				return errors.New("Исполнитель не подтверждён исходной фразой. Уточните имя группы или исполнителя; музыка не изменена.")
+			}
+		}
 	}
 	// Changing queue order must never start or activate a receiver.
 	if c.Action == "shuffle" || c.Action == "unshuffle" {
 		return a.setShuffle(ctx, c.Action == "shuffle")
 	}
-	if err := a.ensureReceiver(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if err := a.ensureReceiver(ctx); err != nil {
+		// A saved session may be in the startup window or first restart.
+		// Never bypass backoff or retry a mutation, queue load or transfer.
+		delay := time.Until(a.receiverRetryAt)
+		if !a.useSoloist || err != errDeviceConnecting || (c.Action != "play" && c.Action != "resume") || delay <= 0 || delay > 5*time.Second {
+			return err
+		}
+		if !waitSoloist(ctx, delay) {
+			return ctx.Err()
+		}
+		if err := a.ensureReceiver(ctx); err != nil {
+			return err
+		}
 	}
 	if c.Action == "like" || c.Action == "unlike" {
 		device, err := a.localDevice(ctx)
@@ -366,6 +487,8 @@ func (a *app) commandLocked(ctx context.Context, c goyplugin.MediaCommand) error
 		if err = a.request(ctx, method, "/me/library?uris="+url.QueryEscape(current.Item.URI), nil, nil); err != nil {
 			return err
 		}
+		a.voiceLike(current.Item.URI, c.Action == "like", time.Now())
+		a.libraryLike(current.Item, c.Action == "like")
 		if a.last.Track.URI == current.Item.URI {
 			liked := c.Action == "like"
 			a.last.Track.Liked = &liked
@@ -381,7 +504,9 @@ func (a *app) commandLocked(ctx context.Context, c goyplugin.MediaCommand) error
 	case "play":
 		var body any
 		var err error
-		if (c.Kind == "track" || (c.Source != "" && explicitTrackRequest(c.Source))) && (c.Source != "" || (c.Query != "" && !strings.HasPrefix(c.Query, "spotify:") && !strings.HasPrefix(c.Query, "https://open.spotify.com/"))) {
+		if learned.Kind != "" {
+			body, err = catalogPlayback(learned)
+		} else if (c.Kind == "track" || (c.Source != "" && explicitTrackRequest(c.Source))) && (c.Source != "" || (c.Query != "" && !strings.HasPrefix(c.Query, "spotify:") && !strings.HasPrefix(c.Query, "https://open.spotify.com/"))) {
 			body, err = a.resolveTrack(ctx, c.Query, c.Source)
 		} else {
 			body, err = a.resolve(ctx, c.Query, c.Kind)
@@ -398,6 +523,13 @@ func (a *app) commandLocked(ctx context.Context, c goyplugin.MediaCommand) error
 			}
 			if err = json.Unmarshal(b, &command); err != nil {
 				return err
+			}
+			uri := command.ContextURI
+			if len(command.URIs) == 1 {
+				uri = command.URIs[0]
+			}
+			if (correctedKey != "" && a.voice.play != nil && a.voice.play.track == uri) || a.rejectedChoice(c.Source, uri) {
+				return errTrackUnclear
 			}
 		}
 	case "resume", "pause", "stop", "next", "previous":
@@ -421,15 +553,22 @@ func (a *app) commandLocked(ctx context.Context, c goyplugin.MediaCommand) error
 			if err := a.awaitSoloistPlayback(ctx, command, before.Item.URI); err != nil {
 				return err
 			}
+			a.soloist.events.clearPlayPending()
 		}
-		a.signal()
-		return nil
+	} else {
+		if a.receiver == nil || a.receiver.control == nil {
+			return errors.New("в сборке отсутствует управление Connect-проигрывателем")
+		}
+		if err := a.receiver.control.command(ctx, a.receiver.done, command); err != nil {
+			return err
+		}
 	}
-	if a.receiver == nil || a.receiver.control == nil {
-		return errors.New("в сборке отсутствует управление Connect-проигрывателем")
-	}
-	if err := a.receiver.control.command(ctx, a.receiver.done, command); err != nil {
-		return err
+	if c.Kind == "result" && learned.Kind != "playlist" && a.voice.user != "" {
+		// Retain listening feedback for the actual selection, not the utterance.
+		v := voiceEntry{URI: learned.Item.URI, Key: voiceHash(libraryKey(learned.Item.Name)), Name: learned.Item.Name}
+		a.voice.play = &voicePlay{choice: v, requestedTitle: learned.Item.Name, explicitTitle: learned.Kind == "track", started: time.Now()}
+	} else {
+		a.voiceControl(c.Source, command, correctedKey, time.Now())
 	}
 	a.signal()
 	return nil
@@ -458,12 +597,15 @@ func (a *app) resolve(ctx context.Context, query, kind string) (any, error) {
 	// The model can mistake a spoken personal playlist title for Favorites.
 	// Preserve an exact saved title before choosing Spotify's liked library.
 	if kind == "favorites" && query != "" && !favoritePlaylistQuery(query) {
-		p, _, err := a.savedPlaylist(ctx, query)
+		p, saved, err := a.savedPlaylist(ctx, query)
 		if err != nil {
 			return nil, err
 		}
 		if p != nil {
 			return p.play()
+		}
+		if personalPlaylistReference(query) {
+			return nil, clarifyPersonalPlaylist(saved)
 		}
 	}
 	if kind == "favorites" || (kind == "playlist" && favoritePlaylistQuery(query)) {
@@ -496,15 +638,21 @@ func (a *app) resolve(ctx context.Context, query, kind string) (any, error) {
 		}
 		return map[string]any{"uris": uris}, nil
 	}
+	var uri string
 	if strings.HasPrefix(query, "spotify:") {
-		return playURI(query)
-	}
-	if u, err := url.Parse(query); err == nil && u.Hostname() == "open.spotify.com" {
+		uri = query
+	} else if u, err := url.Parse(query); err == nil && u.Hostname() == "open.spotify.com" {
 		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-		if len(parts) == 2 {
-			return playURI("spotify:" + parts[0] + ":" + parts[1])
+		if len(parts) != 2 {
+			return nil, errors.New("неверная ссылка Spotify")
 		}
-		return nil, errors.New("неверная ссылка Spotify")
+		uri = "spotify:" + parts[0] + ":" + parts[1]
+	}
+	if uri != "" {
+		if kind != "" && !strings.HasPrefix(uri, "spotify:"+kind+":") {
+			return nil, errors.New("тип ссылки Spotify не совпадает с типом запроса")
+		}
+		return playURI(uri)
 	}
 	if len([]rune(query)) > 300 {
 		return nil, errors.New("слишком длинный музыкальный запрос")
@@ -580,13 +728,23 @@ func (a *app) resolve(ctx context.Context, query, kind string) (any, error) {
 	if kind == "artist" {
 		items = results["artists"].Items
 	}
+	var empty *playlistEntry
 	for _, i := range items {
 		if i.URI != "" {
 			if kind == "playlist" {
+				if i.empty() {
+					if empty == nil {
+						empty = &i
+					}
+					continue
+				}
 				return i.play()
 			}
 			return playURI(i.URI)
 		}
+	}
+	if empty != nil {
+		return empty.play()
 	}
 	return nil, errors.New("в Spotify ничего не найдено; уточните название")
 }
@@ -595,7 +753,7 @@ func favoritePlaylistQuery(query string) bool {
 	q := strings.Join(strings.Fields(strings.ToLower(query)), " ")
 	q = strings.TrimPrefix(q, "плейлист ")
 	switch q {
-	case "любимые треки", "моих любимых треков", "мои любимые треки", "понравившиеся треки", "мои лайки", "любимое", "liked songs", "favorites":
+	case "треки из избранного", "любимые треки", "моих любимых треков", "мои любимые треки", "понравившиеся треки", "мои лайки", "любимое", "liked songs", "favorites":
 		return true
 	}
 	return false

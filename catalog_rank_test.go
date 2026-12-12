@@ -22,6 +22,8 @@ func TestMusicScaffoldingAndQuotedTitles(t *testing.T) {
 		{"Включи песню «Ты знаешь»", "ты знаешь"},
 		{"Включи песню Грустная песня", "грустная песня"},
 		{"Включи «Песня»", "песня"},
+		{"Включ «Битлз»", "битлз"},
+		{"Включи «Включай свет»", "включай свет"},
 		{"Поставь этот трек", "этот трек"},
 	} {
 		got, _ := trackRequest(tc.source)
@@ -68,7 +70,7 @@ func TestRankingIsSoftAndCompleteTitlesBeatCommonWord(t *testing.T) {
 	}{
 		{"девочка ленсды", []catalogChoice{{Item: song("Девочка", "Other Artist", "a"), Kind: "track", Web: true}, {Item: song("ДЕВОЧКА УЭНСДЕЙ", "LIZOGUB", "b"), Kind: "track", Web: true}}, "b"},
 		{"night signal", []catalogChoice{{Item: song("Night", "Artist One", "a"), Kind: "track", Web: true}, {Item: song("Night Signal", "Artist Two", "b"), Kind: "track", Web: true}}, "b"},
-		{"completely damaged speech", []catalogChoice{{Item: song("Verified Web Title", "Verified Artist", "b"), Kind: "track", Web: true}}, "b"},
+		{"completely damaged speech", []catalogChoice{{Item: song("Verified Web Title", "Verified Artist", "b"), Kind: "track", Query: "Verified Web Title Verified Artist", Web: true}}, "b"},
 	} {
 		got, _, ok := rankCatalog(tc.query, "", tc.rows, musicQueryMemory{})
 		if !ok || got.Item.URI != "spotify:track:"+strings.Repeat(tc.want, 22) {
@@ -135,5 +137,102 @@ func TestClarificationCanReturnToRecentTopicAndPartialGuessIsNotCached(t *testin
 	}
 	if cacheableCatalog("crystal signal", song("Crystal", "Other Artist", "c")) {
 		t.Fatal("partial title poisons cache")
+	}
+}
+
+func TestRequestedRecording(t *testing.T) {
+	const title = "With a Little Help From My Friends"
+	cover := song(title, "Sérgio Mendes", "a")
+	for _, tc := range []struct {
+		request, edition string
+		missing          bool
+	}{
+		{"Beatles " + title, " - 2017 Mix", false}, {title + " The Beatles", " - Remastered 2009", false}, {"Битлз " + title, " - Deluxe Edition", false},
+		{title + " от Beatles", " - 2017 Mix", false}, {"Beatles " + title, "", true}, {title + " группы Битлз", "", true},
+	} {
+		t.Run(tc.request+tc.edition, func(t *testing.T) {
+			a := testApp(t)
+			want := song(title+tc.edition, "The Beatles", "b")
+			a.searchHints = func(context.Context, string) ([]string, error) { return []string{"The Beatles " + title}, nil }
+			a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				rows := []item{cover, song(title+" - 2017 Mix", "Joe Cocker", "c"), song("Yesterday", "The Beatles", "d")}
+				if !tc.missing {
+					rows = append(rows, want)
+				}
+				b, _ := json.Marshal(map[string]any{"tracks": map[string]any{"items": rows}})
+				return response(200, string(b)), nil
+			})
+			c, err := a.findCatalog(t.Context(), "Beatles "+title, "Включи "+tc.request+".", false)
+			if tc.missing {
+				if err != errTrackUnclear {
+					t.Fatalf("missing recording got %s: %v", trackDescription(c.Item), err)
+				}
+				return
+			}
+			if err != nil || c.Item.URI != want.URI {
+				t.Fatalf("wrong recording: %s (%v)", trackDescription(c.Item), err)
+			}
+		})
+	}
+}
+
+func TestDiscoveryIsNotAuthorization(t *testing.T) {
+	a := testApp(t)
+	a.searchHints = func(context.Context, string) ([]string, error) {
+		return []string{"Mr. Blue Sky Electric Light Orchestra"}, nil
+	}
+	a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		b, _ := json.Marshal(map[string]any{"tracks": map[string]any{"items": []item{song("Blue Sky & The Painter", "Bastille", "x")}}})
+		return response(200, string(b)), nil
+	})
+	if c, err := a.findCatalog(t.Context(), "", "Включи трек Зелёная река.", false); err != errTrackUnclear {
+		t.Fatal("unrelated web result accepted", c, err)
+	}
+}
+
+func TestTrackRequestStopsAtFollowUp(t *testing.T) {
+	const title = "With a Little Help From My Friends"
+	for _, suffix := range []string{" скажи название альбома", ", расскажи об исполнителе", " и назови альбом"} {
+		name, artist := trackRequest("Включи трек " + title + suffix)
+		if name != libraryKey(title) || artist != "" {
+			t.Error(name, artist)
+		}
+	}
+	for _, s := range []string{"Включи трек Скажи мне", "Включи «Скажи мне»"} {
+		if name, _ := trackRequest(s); name != "скажи мне" {
+			t.Error(s, name)
+		}
+	}
+}
+func TestNamedRecordingBeatsPreviousCover(t *testing.T) {
+	for _, tc := range []struct{ query, title, artist, cover string }{
+		{"Queen Yesterday", "Yesterday", "Queen", "The Beatles"},
+		{"Кино Кукушка", "Кукушка", "Кино", "Полина Гагарина"},
+	} {
+		cover := catalogChoice{Kind: "track", Item: song(tc.title, tc.cover, "a"), familiar: 100}
+		for _, prev := range []musicQueryMemory{{}, {Query: tc.title, Choice: cover, At: time.Now()}} {
+			pool := []catalogChoice{cover}
+			if c, _, ok := rankCatalog(tc.query, "", pool, prev); ok {
+				t.Errorf("%q: selected %s instead of asking (previous %q)", tc.query, trackDescription(c.Item), prev.Query)
+			}
+			wanted := catalogChoice{Kind: "track", Item: song(tc.title, tc.artist, "b")}
+			if c, _, ok := rankCatalog(tc.query, "", append(pool, wanted), prev); !ok || c.Item.URI != wanted.Item.URI {
+				t.Errorf("%q: lost exact artist to %s (previous %q)", tc.query, trackDescription(c.Item), prev.Query)
+			}
+		}
+	}
+}
+
+func TestSearchSharesAlbumWithDialog(t *testing.T) {
+	a := testApp(t)
+	hit := song("Don't Stop Me Now", "Queen", "a")
+	hit.Album.Name = "Jazz"
+	a.httpClient.Transport = roundTrip(func(*http.Request) (*http.Response, error) {
+		b, _ := json.Marshal(map[string]any{"tracks": map[string]any{"items": []item{hit}}})
+		return response(200, string(b)), nil
+	})
+	out, err := a.findMusicTool(t.Context(), json.RawMessage(`{"query":"Don't Stop Me Now"}`))
+	if err != nil || !strings.Contains(out, `"Album":"Jazz"`) {
+		t.Fatal(out, err)
 	}
 }

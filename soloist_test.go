@@ -2,14 +2,17 @@ package main
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/FreeYaS/goy-core/pkg/goyplugin"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -413,5 +416,431 @@ func TestPlaybackConfirmationRejectsPreviousTrackMetadata(t *testing.T) {
 	target.Playing = false
 	if requestedPlayback(track, old.Item.URI, target) {
 		t.Fatal("paused track confirmed as playing")
+	}
+}
+func TestSoloistRetryAfterExit(t *testing.T) {
+	a := testApp(t)
+	a.useSoloist = true
+	done := make(chan struct{})
+	close(done)
+	a.soloist = &soloistReceiver{cancel: func() {}, done: done}
+	if err := a.ensureReceiver(t.Context()); err == nil || a.soloist != nil {
+		t.Fatal("dead receiver kept")
+	}
+	first := a.receiverRetryAt
+	if delay := time.Until(first); delay <= 0 || delay > 5*time.Second {
+		t.Fatal("first retry", delay)
+	}
+	if err := a.ensureReceiver(t.Context()); err == nil || a.receiverRetryAt != first {
+		t.Fatal("early retry or sliding deadline")
+	}
+	// A process that repeatedly dies before login must not spin.
+	a.receiverRetryAt = time.Now().Add(-time.Second)
+	a.soloist = &soloistReceiver{cancel: func() {}, done: done}
+	_ = a.ensureReceiver(t.Context())
+	if delay := time.Until(a.receiverRetryAt); delay < 9*time.Second || delay > 10*time.Second {
+		t.Fatal("second retry", delay)
+	}
+}
+func TestStalledSoloistRestartsWithoutDroppingBinding(t *testing.T) {
+	a := testApp(t)
+	a.useSoloist = true
+	if err := os.MkdirAll(a.soloistData(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker, _ := json.Marshal(playbackBinding{User: "owner", Device: a.deviceName(), DeviceID: "native"})
+	if err := os.WriteFile(a.bindingPath(), marker, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	r := &soloistReceiver{cancel: func() { close(done) }, done: done}
+	a.soloist = r
+	r.events.offlineSince = time.Now().Add(-time.Minute)
+	a.pairUntil = time.Now().Add(time.Minute)
+	if err := a.ensureReceiver(t.Context()); err != nil || a.soloist != r {
+		t.Fatal("pairing interrupted")
+	}
+	a.pairUntil = time.Time{}
+	if err := a.ensureReceiver(t.Context()); err == nil || a.soloist != nil || a.binding().DeviceID != "native" || a.receiverRetryAt.IsZero() {
+		t.Fatal("stalled process not recycled safely")
+	}
+	a.soloist = &soloistReceiver{events: soloistEvents{loggedIn: true}}
+	if err := a.ensureReceiver(t.Context()); err != nil || a.soloistBackoff != 0 {
+		t.Fatal("login did not reset backoff")
+	}
+}
+
+func TestStopClearsPlaybackWaitingForSoloistLogin(t *testing.T) {
+	a := testApp(t)
+	a.useSoloist = true
+	if err := os.MkdirAll(a.soloistData(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	testPlaybackBinding(t, a, "owner")
+	done := make(chan struct{})
+	r := &soloistReceiver{done: done, cancel: func() { close(done) }}
+	a.soloist = r
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	call, updates := serveStopTestPlayer(t, ctx, a)
+	if err := call("play", "spotify:track:1234567890123456789012"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { a.cancelOperation(); a.operationWG.Wait() }()
+	for {
+		r.events.mu.Lock()
+		waiting := r.events.loginReady != nil
+		if waiting {
+			// Running receiver maintenance now would recycle the offline process.
+			r.events.offlineSince = time.Now().Add(-time.Minute)
+		}
+		r.events.mu.Unlock()
+		if waiting {
+			break
+		}
+		if !waitSoloist(ctx, time.Millisecond) {
+			t.Fatal("play never waited for login")
+		}
+	}
+	if err := call("stop", ""); err != nil {
+		t.Fatalf("stop while login is pending: %v", err)
+	}
+	a.operationWG.Wait()
+	if a.soloist != r || !a.receiverRetryAt.IsZero() {
+		t.Fatal("stop tried to recover the offline receiver")
+	}
+	r.events.mu.Lock()
+	r.events.loggedIn = true
+	r.events.loginReadyLocked()
+	r.events.mu.Unlock()
+	readUpdate := func() goyplugin.MediaState {
+		select {
+		case state := <-updates:
+			return state
+		case <-ctx.Done():
+			t.Fatal("missing media update")
+			return goyplugin.MediaState{}
+		}
+	}
+	pending, stopped := readUpdate(), readUpdate()
+	if !pending.Pending || stopped.Pending || stopped.State != goyplugin.MediaStopped || stopped.Error != "" {
+		t.Fatalf("media updates: pending=%+v stopped=%+v", pending, stopped)
+	}
+}
+
+func serveStopTestPlayer(t *testing.T, ctx context.Context, a *app) (func(string, string) error, <-chan goyplugin.MediaState) {
+	t.Helper()
+	hostSide, pluginSide := net.Pipe()
+	t.Cleanup(func() { hostSide.Close(); pluginSide.Close() })
+	updates := make(chan goyplugin.MediaState, 4)
+	host := goyplugin.NewConn(hostSide, hostSide, func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+		var in struct {
+			Point string
+			Input goyplugin.MediaState
+		}
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		if method != goyplugin.MCall || in.Point != "media.update" {
+			t.Errorf("unexpected RPC: %s %s", method, in.Point)
+			return nil, nil
+		}
+		updates <- in.Input
+		return struct{}{}, nil
+	})
+	a.p.Player("spotify", a.command)
+	go host.Run(ctx)
+	go a.p.Serve(ctx, pluginSide, pluginSide)
+	if err := host.Call(ctx, goyplugin.MInitialize, goyplugin.InitParams{ID: "spotify", Dir: a.p.Dir, DataDir: a.p.DataDir}, nil); err != nil {
+		t.Fatal(err)
+	}
+	call := func(action, query string) error {
+		return host.Call(ctx, goyplugin.MProvide, map[string]any{
+			"point": "media.player",
+			"input": goyplugin.MediaCommand{Player: "spotify", Action: action, Query: query},
+		}, nil)
+	}
+	return call, updates
+}
+
+type soloistPipeUpgrade struct {
+	*httptest.ResponseRecorder
+	conn net.Conn
+}
+
+func (w soloistPipeUpgrade) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.conn, bufio.NewReadWriter(bufio.NewReader(w.conn), bufio.NewWriter(w.conn)), nil
+}
+
+func TestStopPausesSoloistBeforePlaybackEvent(t *testing.T) {
+	for _, scenario := range []string{"play acknowledged", "play awaiting acknowledgement", "queue load"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			a := testApp(t)
+			a.useSoloist = true
+			a.soloist = &soloistReceiver{events: soloistEvents{loggedIn: true, active: true}}
+			s := &a.soloist.events
+			s.ownerOK.Store(true)
+			loaded := make(chan struct{}, 1)
+			if scenario == "queue load" {
+				a.autoplay = false
+				s.deviceID = "local-speaker"
+				a.httpClient.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+					if req.Method != "PUT" || req.URL.Path != "/v1/me/player/play" || req.URL.Query().Get("device_id") != s.deviceID {
+						return nil, fmt.Errorf("unexpected Spotify request: %s %s", req.Method, req.URL)
+					}
+					loaded <- struct{}{}
+					return response(204, ""), nil
+				})
+			}
+			client, server := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+			var receiver *websocket.Conn
+			dialer := &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+				upgrade := soloistPipeUpgrade{httptest.NewRecorder(), server}
+				var err error
+				receiver, err = websocket.Accept(upgrade, req, nil)
+				res := upgrade.Result()
+				res.Body = client
+				return res, err
+			})}
+			conn, _, err := websocket.Dial(ctx, "ws://soloist.test", &websocket.DialOptions{HTTPClient: dialer})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.conn = conn
+			call, _ := serveStopTestPlayer(t, ctx, a)
+			if err := call("play", "spotify:track:1234567890123456789012"); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { a.cancelOperation(); a.operationWG.Wait() }()
+			if scenario == "queue load" {
+				select {
+				case <-loaded:
+				case <-ctx.Done():
+					t.Fatal("play did not load the queue")
+				}
+			} else {
+				var cmd struct{ Command string }
+				if err := wsjson.Read(ctx, receiver, &cmd); err != nil || cmd.Command != "play" {
+					t.Fatalf("expected play dispatch, got %q (%v)", cmd.Command, err)
+				}
+			}
+			if scenario == "play acknowledged" {
+				s.mu.Lock()
+				s.pending <- true
+				s.mu.Unlock()
+				s.commandMu.Lock()
+				s.commandMu.Unlock()
+			}
+			// Keep the event snapshot idle while Stop cancels Play.
+			paused := make(chan error, 1)
+			go func() {
+				var pause struct{ Command string }
+				err := wsjson.Read(ctx, receiver, &pause)
+				if err == nil && pause.Command != "pause" {
+					err = fmt.Errorf("expected pause, got %q", pause.Command)
+				}
+				paused <- err
+				if err == nil {
+					s.mu.Lock()
+					s.pending <- true
+					s.mu.Unlock()
+				}
+			}()
+			if err := call("stop", ""); err != nil {
+				t.Fatalf("stop returned an error: %v", err)
+			}
+			select {
+			case err := <-paused:
+				if err != nil {
+					t.Fatal(err)
+				}
+			default:
+				t.Fatal("stop returned success before sending pause")
+			}
+		})
+	}
+}
+
+func TestSavedSoloistRecoversEmptyCloudPlayer(t *testing.T) {
+	for _, scenario := range []string{"idle", "login delayed", "warming", "phone", "wrong account", "lost session", "no confirmation", "late player", "late device", "unlisted", "unlisted then phone"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			a := testApp(t)
+			a.useSoloist = true
+			if err := os.MkdirAll(a.soloistData(), 0700); err != nil {
+				t.Fatal(err)
+			}
+			marker, _ := json.Marshal(playbackBinding{User: "owner", Device: a.deviceName(), DeviceID: "native"})
+			if err := os.WriteFile(a.bindingPath(), marker, 0600); err != nil {
+				t.Fatal(err)
+			}
+			info := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				json.NewEncoder(w).Encode(map[string]string{"deviceID": "native", "remoteName": a.deviceName()})
+			}))
+			defer info.Close()
+			a.soloist = &soloistReceiver{infoURL: info.URL, events: soloistEvents{loggedIn: true, active: true}}
+			s := &a.soloist.events
+			transfers, loads, reads := 0, 0, 0
+			if scenario == "login delayed" {
+				s.loggedIn = false
+				timer := time.AfterFunc(50*time.Millisecond, func() { s.mu.Lock(); s.loggedIn = true; s.loginReadyLocked(); s.mu.Unlock() })
+				defer timer.Stop()
+			}
+			a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /v1/me/player/devices":
+					if scenario == "unlisted" || scenario == "unlisted then phone" {
+						if reads > 0 && reads < 4 {
+							return response(200, `{"devices":[]}`), nil
+						}
+						if scenario == "unlisted then phone" && reads >= 4 {
+							return response(200, `{"devices":[{"id":"native","name":"`+a.deviceName()+`"},{"id":"phone","is_active":true}]}`), nil
+						}
+					}
+					if scenario == "late device" && reads > 8 {
+						return response(200, `{"devices":[{"id":"native","name":"`+a.deviceName()+`","is_active":true}]}`), nil
+					}
+					return response(200, `{"devices":[{"id":"native","name":"`+a.deviceName()+`","is_active":false},{"id":"phone","name":"phone","is_active":false}]}`), nil
+				case "GET /v1/me":
+					if scenario == "wrong account" {
+						return response(200, `{"id":"other"}`), nil
+					}
+					return response(200, `{"id":"owner"}`), nil
+				case "GET /v1/me/player":
+					reads++
+					if scenario == "warming" && reads <= 2 {
+						return response(503, ""), nil
+					}
+					if scenario == "phone" {
+						return response(200, `{"device":{"id":"phone"},"is_playing":true}`), nil
+					}
+					if scenario == "late player" && reads <= 8 {
+						return response(503, ""), nil
+					}
+					if scenario == "late player" {
+						return response(200, `{"device":{"id":"native"}}`), nil
+					}
+					if transfers == 0 || scenario == "no confirmation" || scenario == "late device" {
+						return response(204, ""), nil
+					}
+					return response(200, `{"device":{"id":"native"}}`), nil
+				case "PUT /v1/me/player":
+					var in struct {
+						IDs  []string `json:"device_ids"`
+						Play *bool    `json:"play"`
+					}
+					if json.NewDecoder(r.Body).Decode(&in) != nil || len(in.IDs) != 1 || in.IDs[0] != "native" || in.Play == nil || *in.Play || s.ownerOK.Load() {
+						t.Fatal("wrong activation")
+					}
+					transfers++
+					if scenario == "lost session" {
+						s.session++
+					}
+					return response(204, ""), nil
+				case "PUT /v1/me/player/play":
+					if r.URL.Query().Get("device_id") != "native" || !s.ownerOK.Load() {
+						t.Fatal("unconfirmed load")
+					}
+					loads++
+					return response(204, ""), nil
+				}
+				t.Fatal("unexpected request", r.Method, r.URL.Path)
+				return nil, nil
+			})
+			timeout := 1200 * time.Millisecond
+			if scenario == "unlisted" || scenario == "unlisted then phone" {
+				timeout = 3 * time.Second
+			}
+			if scenario == "late player" || scenario == "late device" {
+				timeout = 8 * time.Second
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), timeout)
+			defer cancel()
+			err := a.soloistCommand(ctx, nativeCommand{Action: "play", ContextURI: "spotify:user:owner:collection"})
+			if scenario == "idle" || scenario == "login delayed" || scenario == "warming" || scenario == "late player" || scenario == "late device" || scenario == "unlisted" {
+				wantTransfers := 1
+				if scenario == "late player" {
+					wantTransfers = 0
+				}
+				if err != nil || transfers != wantTransfers || loads != 1 || !s.ownerOK.Load() {
+					t.Fatal("idle recovery failed", err, transfers, loads)
+				}
+				return
+			}
+			if err == nil || loads != 0 || s.ownerOK.Load() || transfers > 1 || ((scenario == "phone" || scenario == "wrong account" || scenario == "unlisted then phone") && transfers != 0) {
+				t.Fatal("unsafe activation", err, transfers, loads)
+			}
+			if scenario == "unlisted then phone" && reads < 4 {
+				t.Fatal("gave up before the device list caught up", err, reads)
+			}
+		})
+	}
+}
+func TestSoloistSnapshotOnlyPlaysLocally(t *testing.T) {
+	s := soloistEvents{loggedIn: true, active: true, state: map[string]json.RawMessage{"status": json.RawMessage(`"playing"`), "item": json.RawMessage(`{"uri":"spotify:track:remote"}`)}}
+	s.ownerOK.Store(true)
+	for _, tc := range []struct{ logged, active, owner, want bool }{
+		{true, true, true, true}, {true, false, true, false}, {false, true, true, false}, {true, true, false, false},
+	} {
+		s.loggedIn, s.active = tc.logged, tc.active
+		s.ownerOK.Store(tc.owner)
+		_, _, p := s.snapshot()
+		if p.Playing != tc.want || p.Item.URI != "spotify:track:remote" {
+			t.Errorf("logged=%t active=%t owner=%t: playing=%t track=%q", tc.logged, tc.active, tc.owner, p.Playing, p.Item.URI)
+		}
+	}
+}
+
+func TestColdSoloistRetryBudget(t *testing.T) {
+	a := testApp(t)
+	a.useSoloist = true
+	if err := os.MkdirAll(a.soloistData(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker, _ := json.Marshal(playbackBinding{User: "owner", Device: a.deviceName(), DeviceID: "native"})
+	if err := os.WriteFile(a.bindingPath(), marker, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	r := &soloistReceiver{cancel: func() { close(done) }, done: done}
+	a.soloist = r
+	r.events.offlineSince = time.Now().Add(-20 * time.Second)
+	if err := a.ensureReceiver(t.Context()); err != nil || a.soloist != r {
+		t.Fatal("normal reconnect grace lost", err)
+	}
+	r.events.cold = true
+	if r.events.nextCheck(time.Minute) > time.Second {
+		t.Fatal("cold retry not scheduled")
+	}
+	if err := a.ensureReceiver(t.Context()); err != errDeviceConnecting || a.soloist != nil {
+		t.Fatal("still waiting for the first stalled login", err)
+	}
+}
+
+func TestLoginWaitCancelledBeforePlayback(t *testing.T) {
+	a := testApp(t)
+	a.useSoloist = true
+	if err := os.MkdirAll(a.soloistData(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker, _ := json.Marshal(playbackBinding{User: "owner", Device: a.deviceName(), DeviceID: "native"})
+	if err := os.WriteFile(a.bindingPath(), marker, 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.soloist = &soloistReceiver{done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	timer := time.AfterFunc(15*time.Millisecond, cancel)
+	defer timer.Stop()
+	if err := a.soloistCommand(ctx, nativeCommand{Action: "play", ContextURI: "spotify:artist:demo"}); err != context.Canceled {
+		t.Fatal(err)
+	}
+	if a.soloist.events.ownerOK.Load() {
+		t.Fatal("claimed ownership without login")
 	}
 }

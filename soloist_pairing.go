@@ -48,7 +48,7 @@ func (a *app) activateSoloist(ctx context.Context, in goyplugin.ServiceRequest) 
 		if err == nil {
 			logged, _, _ := a.soloist.events.snapshot()
 			if logged {
-				err = a.restoreSoloistOwner(ctx)
+				err = a.restoreSoloistOwner(ctx, true)
 			}
 		}
 	} else if !a.pairingActive() {
@@ -65,6 +65,7 @@ func (a *app) activateSoloist(ctx context.Context, in goyplugin.ServiceRequest) 
 			a.pairTransferAt = time.Time{}
 			a.pairUntil = time.Now().Add(5 * time.Minute)
 			a.receiverRetryAt = time.Time{}
+			a.soloistBackoff = 0
 			err = a.ensureSoloist(ctx)
 		}
 	} else {
@@ -87,9 +88,6 @@ func (a *app) activateSoloist(ctx context.Context, in goyplugin.ServiceRequest) 
 	return status
 }
 func (a *app) pollSoloistPairing(ctx context.Context) error {
-	if a.soloist == nil {
-		return nil
-	}
 	bound := a.binding()
 	if bound.User == "" && !a.pairingActive() {
 		if !a.pairUntil.IsZero() {
@@ -99,10 +97,10 @@ func (a *app) pollSoloistPairing(ctx context.Context) error {
 		}
 		return nil
 	}
-	if bound.User != "" && a.soloist.events.ownerOK.Load() {
+	if a.soloist == nil || (bound.User != "" && a.soloist.events.ownerOK.Load()) {
 		return nil
 	}
-	logged, _, _ := a.soloist.events.snapshot()
+	session, logged := a.soloist.events.login()
 	if !logged {
 		return nil
 	}
@@ -155,7 +153,9 @@ func (a *app) pollSoloistPairing(ctx context.Context) error {
 			return err
 		}
 	}
-	a.soloist.events.ownerOK.Store(true)
+	if !a.soloist.events.verifyOwner(session) {
+		return errDeviceConnecting
+	}
 	a.outputAllowed.Store(true)
 	a.pairUntil = time.Time{}
 	a.pairUser = ""

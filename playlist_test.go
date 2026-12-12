@@ -125,3 +125,23 @@ func TestSavedPlaylistOnNextPageAndUnknownSizeRemainPlayable(t *testing.T) {
 		t.Fatalf("valid saved playlist rejected: %v %v (%d requests)", result, err, count)
 	}
 }
+func TestAmbiguousFavoritesAndEmptyCatalogHit(t *testing.T) {
+	a := testApp(t)
+	a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/v1/me/playlists":
+			return response(200, `{"items":[{"name":"Дорога","uri":"spotify:playlist:aaaaaaaaaaaaaaaaaaaaaa"}]}`), nil
+		case "/v1/search":
+			return response(200, `{"playlists":{"items":[{"name":"A","uri":"spotify:playlist:aaaaaaaaaaaaaaaaaaaaaa","items":{"total":0}},{"name":"B","uri":"spotify:playlist:bbbbbbbbbbbbbbbbbbbbbb","tracks":{"total":8}}]}}`), nil
+		default:
+			return response(500, ""), nil
+		}
+	})
+	if _, err := a.resolve(t.Context(), "мой плейлист", "favorites"); err == nil || !strings.Contains(err.Error(), "Дорога") {
+		t.Error("missing clarification", err)
+	}
+	result, err := a.resolve(t.Context(), "rock", "playlist")
+	if err != nil || !strings.Contains(fmt.Sprint(result), "spotify:playlist:bbbbbbbbbbbbbbbbbbbbbb") {
+		t.Error(result, err)
+	}
+}

@@ -166,6 +166,7 @@ func (a *app) installRuntime(ctx context.Context, client *http.Client) error {
 	}
 	a.receiverFailure = ""
 	a.receiverRetryAt = time.Time{}
+	a.soloistBackoff = 0
 	return nil
 }
 func unpackRuntime(input io.Reader, root string) error {

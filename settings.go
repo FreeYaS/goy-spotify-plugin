@@ -87,6 +87,9 @@ func (a *app) applySettingsLocked(values map[string]any) {
 	if previous != nil && reflect.DeepEqual(connectionSettings(previous), connectionSettings(values)) {
 		return
 	}
+	a.voice = voiceProfile{}
+	a.dropLibrary(false)
+	a.dropTaste(false)
 	a.pairUntil = time.Time{}
 	a.pairUser = ""
 	// Configuring or reconfiguring transport never reuses a stale live socket.
@@ -98,6 +101,7 @@ func (a *app) applySettingsLocked(values map[string]any) {
 	if transport, ok := a.httpClient.Transport.(*http.Transport); ok {
 		transport.CloseIdleConnections()
 	}
+	a.setArtwork("")
 	a.httpClient = newHTTPClient()
 	a.gateway = nil
 	a.proxyEnabled = false
@@ -178,6 +182,7 @@ func (a *app) applySettingsLocked(values map[string]any) {
 	}
 	a.lastError = ""
 	a.receiverRetryAt = time.Time{}
+	a.soloistBackoff = 0
 	a.receiverFailure = ""
 	a.signal()
 }

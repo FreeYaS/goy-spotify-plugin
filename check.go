@@ -39,7 +39,7 @@ func (a *app) checkConnection(ctx context.Context, origin string) goyplugin.Serv
 		return status
 	}
 	if a.useSoloist && a.binding().User != "" {
-		if err := a.restoreSoloistOwner(ctx); err != nil {
+		if err := a.restoreSoloistOwner(ctx, true); err != nil {
 			status.Checks = append(status.Checks, goyplugin.ServiceCheck{Name: "Плеер колонки", Text: err.Error()})
 			return status
 		}

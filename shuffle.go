@@ -12,14 +12,34 @@ import (
 
 // Old cores reject unknown actions in media.update, so opt in only after
 // the host advertises them. Existing playback remains available on old cores.
+var shuffleCapabilities = [...][]string{
+	capabilities,
+	append(slices.Clone(capabilities), "shuffle"),
+	append(slices.Clone(capabilities), "unshuffle"),
+	append(slices.Clone(capabilities), "shuffle", "unshuffle"),
+}
+
+// Immutable slices: published states may retain them across updates.
 func (a *app) mediaCapabilities() []string {
-	can := slices.Clone(capabilities)
-	for _, action := range []string{"shuffle", "unshuffle"} {
-		if slices.Contains(a.p.MediaActions, action) && (!a.useSoloist || a.soloist == nil || a.soloist.events.shuffleAvailable()) {
-			can = append(can, action)
+	mask := 0
+	for _, action := range a.p.MediaActions {
+		switch action {
+		case "shuffle":
+			mask |= 1
+		case "unshuffle":
+			mask |= 2
 		}
 	}
-	return can
+	if mask != 0 && a.useSoloist && a.soloist != nil {
+		s := &a.soloist.events
+		s.mu.Lock()
+		blocked := s.shuffleBlocked
+		s.mu.Unlock()
+		if blocked {
+			return capabilities
+		}
+	}
+	return shuffleCapabilities[mask]
 }
 
 func (a *app) setShuffle(ctx context.Context, enabled bool) error {
@@ -30,20 +50,27 @@ func (a *app) setShuffle(ctx context.Context, enabled bool) error {
 			return errors.New("Spotify Connect на колонке ещё не готов.")
 		}
 		s := &a.soloist.events
-		if !s.shuffleAvailable() {
+		s.mu.Lock()
+		session := s.session
+		ready, blocked := s.canShuffleLocked(session), s.shuffleBlocked
+		s.mu.Unlock()
+		if blocked {
 			return errors.New("Spotify не разрешает перемешивание текущей очереди. Откройте плейлист или понравившиеся треки.")
 		}
-		logged, active, p := s.snapshot()
-		if !logged || !active || p.Item.URI == "" {
+		if !ready {
+			return errDeviceConnecting
+		}
+		_, _, p := s.snapshot()
+		if p.Item.URI == "" {
 			return errors.New("На колонке нет текущей очереди для перемешивания.")
 		}
 		if p.Shuffle == nil || *p.Shuffle != enabled {
-			if err := s.command(ctx, "set_shuffle", map[string]any{"enabled": enabled}); err != nil {
+			if err := s.sendCommand(ctx, "set_shuffle", map[string]any{"enabled": enabled}, session); err != nil {
 				return err
 			}
-			if err := s.waitShuffle(ctx, enabled); err != nil {
-				return err
-			}
+		}
+		if err := s.waitShuffle(ctx, enabled, session); err != nil {
+			return err
 		}
 	} else {
 		device, err := a.localDevice(ctx)
@@ -78,9 +105,13 @@ func (a *app) setShuffle(ctx context.Context, enabled bool) error {
 }
 
 // Await existing state events; no polling or background goroutine.
-func (s *soloistEvents) waitShuffle(ctx context.Context, enabled bool) error {
+func (s *soloistEvents) waitShuffle(ctx context.Context, enabled bool, session uint64) error {
 	for {
 		s.mu.Lock()
+		if !s.canShuffleLocked(session) {
+			s.mu.Unlock()
+			return errDeviceConnecting
+		}
 		var options struct {
 			Shuffle *bool `json:"shuffle"`
 		}
@@ -104,17 +135,13 @@ func (s *soloistEvents) waitShuffle(ctx context.Context, enabled bool) error {
 
 // An advertised empty actions object means explicitly unavailable. Older
 // receivers without the field keep their previous compatibility behavior.
-func (s *soloistEvents) shuffleAvailable() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	raw, known := s.state["available_actions"]
-	if !known {
-		return true
+func (s *soloistEvents) setActionsLocked(raw json.RawMessage) {
+	var actions struct {
+		Shuffle json.RawMessage `json:"shuffle"`
 	}
-	var actions map[string]json.RawMessage
-	if json.Unmarshal(raw, &actions) != nil {
-		return false
-	}
-	_, ok := actions["shuffle"]
-	return ok
+	s.shuffleBlocked = json.Unmarshal(raw, &actions) != nil || actions.Shuffle == nil
+}
+
+func (s *soloistEvents) canShuffleLocked(session uint64) bool {
+	return s.conn != nil && session == s.session && s.loggedIn && s.active && s.ownerOK.Load()
 }

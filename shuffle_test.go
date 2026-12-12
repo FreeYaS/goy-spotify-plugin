@@ -195,7 +195,7 @@ func TestAdvertisedQueueWithoutShuffleRejectsImmediately(t *testing.T) {
 	a.p.MediaActions = []string{"shuffle", "unshuffle"}
 	s := &a.soloist.events
 	s.ownerOK.Store(true)
-	s.state = map[string]json.RawMessage{"available_actions": json.RawMessage(`{"pause":{},"seek":{}}`)}
+	s.setActionsLocked(json.RawMessage(`{"pause":{},"seek":{}}`))
 	if slices.Contains(a.mediaCapabilities(), "shuffle") {
 		t.Fatal("unsupported shuffle exposed")
 	}
@@ -204,8 +204,20 @@ func TestAdvertisedQueueWithoutShuffleRejectsImmediately(t *testing.T) {
 	if err == nil || time.Since(start) > time.Second {
 		t.Fatal("unsupported shuffle waited", err)
 	}
-	s.state["available_actions"] = json.RawMessage(`{"shuffle":{}}`)
+	s.setActionsLocked(json.RawMessage(`{"shuffle":{}}`))
 	if !slices.Contains(a.mediaCapabilities(), "shuffle") {
 		t.Fatal("available shuffle hidden")
+	}
+}
+func TestDisconnectedShuffleCannotUseOldOptions(t *testing.T) {
+	a := testApp(t)
+	a.useSoloist = true
+	a.soloist = &soloistReceiver{}
+	s := &a.soloist.events
+	s.loggedIn, s.active = true, true
+	s.ownerOK.Store(true)
+	s.state = map[string]json.RawMessage{"options": json.RawMessage(`{"shuffle":true}`), "item": json.RawMessage(`{"uri":"spotify:track:old"}`)}
+	if err := a.setShuffle(t.Context(), true); err == nil || a.last.Shuffle != nil {
+		t.Fatal("cached state accepted after disconnect")
 	}
 }

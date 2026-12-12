@@ -27,6 +27,7 @@ func newHTTPClient() *httpClient {
 }
 
 type token struct {
+	Scope    string    `json:"scope,omitempty"`
 	Access   string    `json:"access_token"`
 	Refresh  string    `json:"refresh_token"`
 	Expires  time.Time `json:"expires"`
@@ -66,6 +67,47 @@ func (a *app) saveToken(t token) error {
 	}
 	return os.Rename(a.tokenPath()+".tmp", a.tokenPath())
 }
+
+// Hide both receiver bindings before publishing the replacement token so a
+// restart cannot pair it with the old account. Leave live state alone until
+// the token is saved, and put the bindings back if the switch fails.
+func (a *app) replaceAccountToken(t token) error {
+	dir := a.p.DataDir
+	backup, err := os.MkdirTemp(dir, ".spotify-binding-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(backup) // A failed rollback leaves its backup available.
+
+	var moved []string
+	for _, name := range []string{librespotBindingFile, soloistBindingFile} {
+		moveErr := os.Rename(filepath.Join(dir, name), filepath.Join(backup, name))
+		if os.IsNotExist(moveErr) {
+			continue
+		}
+		if moveErr != nil {
+			err = moveErr
+			break
+		}
+		moved = append(moved, name)
+	}
+	if err == nil {
+		err = a.saveToken(t)
+	}
+	if err != nil {
+		for _, name := range moved {
+			if restoreErr := os.Rename(filepath.Join(backup, name), filepath.Join(dir, name)); restoreErr != nil {
+				err = errors.Join(err, restoreErr)
+			}
+		}
+		return err
+	}
+	for _, name := range moved {
+		_ = os.Remove(filepath.Join(backup, name))
+	}
+	return nil
+}
+
 func validOrigin(raw string) bool {
 	u, err := url.Parse(raw)
 	return err == nil && u.Host != "" && u.User == nil && u.RawQuery == "" && u.Fragment == "" && (u.Path == "" || u.Path == "/") && (u.Scheme == "https" || (u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "::1")))
@@ -113,6 +155,17 @@ func (a *app) status(origins ...string) goyplugin.ServiceStatus {
 			s.NextStep = "player"
 		} else {
 			s.NextStep = "check"
+		}
+	}
+	if s.Connected && s.NextStep == "check" && !a.token.personalized() {
+		s.NextStep = "authorize"
+		for i := range s.Wizard {
+			step := &s.Wizard[i]
+			if step.ID == "authorize" {
+				step.Title = "Обновите разрешения Spotify"
+				step.Text = "Для персонального поиска разрешите чтение топа, недавних треков и подписок. Войдите в тот же аккаунт, чтобы сохранить привязку и предпочтения. Другой аккаунт сбросит их."
+				step.Button = "Обновить разрешения"
+			}
 		}
 	}
 	if a.settingsError != "" {
@@ -236,7 +289,7 @@ func (a *app) service(ctx context.Context, in goyplugin.ServiceRequest) (result 
 		}
 		a.pending = pendingLogin{state: state, verifier: verifier, redirect: redirect, origin: origin, expires: time.Now().Add(10 * time.Minute)}
 		hash := sha256.Sum256([]byte(verifier))
-		q := url.Values{"client_id": {a.pub.ClientID}, "response_type": {"code"}, "redirect_uri": {redirect}, "state": {state}, "code_challenge_method": {"S256"}, "code_challenge": {base64.RawURLEncoding.EncodeToString(hash[:])}, "scope": {"streaming user-read-private user-read-playback-state user-modify-playback-state user-library-read user-library-modify playlist-read-private playlist-read-collaborative"}}
+		q := url.Values{"client_id": {a.pub.ClientID}, "response_type": {"code"}, "redirect_uri": {redirect}, "state": {state}, "code_challenge_method": {"S256"}, "code_challenge": {base64.RawURLEncoding.EncodeToString(hash[:])}, "scope": {"streaming user-read-private user-read-playback-state user-modify-playback-state user-library-read user-library-modify playlist-read-private playlist-read-collaborative " + personalizationScopes}}
 		a.pending.url = a.authorizeURL + "?" + q.Encode()
 		return goyplugin.ServiceStatus{Ready: true, URL: a.pending.url, CallbackOrigin: u.Scheme + "://" + u.Host, Manual: a.manualLogin(origin, redirect)}, nil
 	case "callback":
@@ -267,19 +320,35 @@ func (a *app) service(ctx context.Context, in goyplugin.ServiceRequest) (result 
 		if t.Refresh == "" {
 			return nil, errors.New("Spotify не выдал постоянное разрешение; повторите вход")
 		}
-		if err = a.saveToken(t); err != nil {
+		keep, err := a.sameAccount(ctx, t)
+		if err != nil {
+			return nil, err
+		}
+		if keep && !t.personalized() {
+			return nil, errors.New("Spotify не подтвердил новые разрешения. Старое подключение сохранено.")
+		}
+		if keep {
+			if err = a.saveToken(t); err != nil {
+				return nil, err
+			}
+			a.token = t
+			a.signal()
+			return a.status(in.Origin), nil
+		}
+		if err = a.replaceAccountToken(t); err != nil {
 			return nil, err
 		}
 		a.stopReceiver()
+		a.clearBindingState()
+		a.last = goyplugin.MediaState{}
 		a.token = t
+		a.setArtwork("")
 		a.clearCatalogContext()
 		a.pairUntil = time.Time{}
 		a.pairUser = ""
-		if err = a.clearBinding(); err != nil {
-			return nil, err
-		}
 		a.lastError = ""
 		a.receiverRetryAt = time.Time{}
+		a.soloistBackoff = 0
 		a.receiverFailure = ""
 		a.signal()
 		return a.status(in.Origin), nil
@@ -291,6 +360,9 @@ func (a *app) service(ctx context.Context, in goyplugin.ServiceRequest) (result 
 		a.stopReceiver()
 		_ = os.RemoveAll(a.soloistData())
 		a.token = token{}
+		a.soloistBackoff = 0
+		a.receiverRetryAt = time.Time{}
+		a.setArtwork("")
 		a.clearCatalogContext()
 		a.pairUntil = time.Time{}
 		a.pairUser = ""
@@ -330,6 +402,7 @@ func (a *app) exchange(ctx context.Context, form url.Values) (token, error) {
 		Access  string `json:"access_token"`
 		Refresh string `json:"refresh_token"`
 		Expires int    `json:"expires_in"`
+		Scope   string `json:"scope"`
 	}
 	if err = json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&t); err != nil {
 		return token{}, errors.New("неверный ответ Spotify")
@@ -337,7 +410,7 @@ func (a *app) exchange(ctx context.Context, form url.Values) (token, error) {
 	if t.Access == "" || t.Expires <= 0 {
 		return token{}, errors.New("Spotify не выдал разрешение")
 	}
-	return token{Access: t.Access, Refresh: t.Refresh, Expires: time.Now().Add(time.Duration(t.Expires) * time.Second), ClientID: a.pub.ClientID}, nil
+	return token{Scope: t.Scope, Access: t.Access, Refresh: t.Refresh, Expires: time.Now().Add(time.Duration(t.Expires) * time.Second), ClientID: a.pub.ClientID}, nil
 }
 func (a *app) access(ctx context.Context) (string, error) {
 	if a.token.Refresh != "" && a.token.ClientID != a.pub.ClientID {
@@ -352,6 +425,9 @@ func (a *app) access(ctx context.Context) (string, error) {
 	t, err := a.exchange(ctx, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {a.token.Refresh}, "client_id": {a.pub.ClientID}})
 	if err != nil {
 		return "", err
+	}
+	if t.Scope == "" {
+		t.Scope = a.token.Scope
 	}
 	if t.Refresh == "" {
 		t.Refresh = a.token.Refresh

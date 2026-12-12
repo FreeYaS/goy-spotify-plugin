@@ -6,15 +6,145 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func song(title, artist, id string) item {
 	c := item{Name: title, URI: "spotify:track:" + strings.Repeat(id, 22)}
-	c.Artists = append(c.Artists, struct {
-		Name string `json:"name"`
-	}{artist})
+	c.Artists = append(c.Artists, credit{Name: artist})
 	return c
 }
+func TestArtistOriginalSpellingNeedsExactCatalogName(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ok   bool
+	}{
+		{"QUEEN", true}, {"Queen + Adam Lambert", false}, {"The Queen", false}, {"Queens", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := testApp(t)
+			a.searchHints = func(context.Context, string) ([]string, error) {
+				t.Fatal("original artist spelling triggered a second model lookup")
+				return nil, nil
+			}
+			calls := 0
+			a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				calls++
+				q := r.URL.Query()
+				if q.Get("type") != "artist" || !strings.EqualFold(q.Get("q"), "Queen") {
+					t.Fatalf("unexpected search %v", q)
+				}
+				return response(200, `{"artists":{"items":[{"name":"Queen Tribute","uri":"spotify:artist:aaaaaaaaaaaaaaaaaaaaaa"},{"name":"`+tc.name+`","uri":"spotify:artist:bbbbbbbbbbbbbbbbbbbbbb"}]},"tracks":{"items":[{"name":"Queen","uri":"spotify:track:cccccccccccccccccccccc"}]}}`), nil
+			})
+			out, err := a.resolve(t.Context(), "Queen", "artist")
+			if calls != 1 {
+				t.Fatalf("%d searches", calls)
+			}
+			if !tc.ok {
+				if err != errTrackUnclear || out != nil {
+					t.Fatal("non-exact artist accepted", out, err)
+				}
+				return
+			}
+			body, ok := out.(map[string]any)
+			if err != nil || !ok || body["context_uri"] != "spotify:artist:bbbbbbbbbbbbbbbbbbbbbb" || body["expected_artist"] != tc.name {
+				t.Fatal(out, err)
+			}
+		})
+	}
+}
+
+func TestArtistSearchHonorsSpokenName(t *testing.T) {
+	const matchedURI = "spotify:artist:aaaaaaaaaaaaaaaaaaaaaa"
+	for _, tc := range []struct {
+		q, result, hint string
+		ok              bool
+	}{
+		{"The Beatles", "The Beatles", "", true},
+		{"Битлз", "The Beatles", "", true},
+		{"Битлз", "The Beatles", "The Beatles", true},
+		{"Вудкит", "Woodkid", "Woodkid", true},
+		{"Вудкит", "Woodkid Tribute", "Woodkid", false},
+		{"Вудкит", "Woodstock", "Woodstock", false},
+		{"Митлз", "MitiS", "MitiS", false},
+		{"Битлз", "IOWA", "IOWA Бьёт бит", false},
+		{"The Beatles", "The Beatles Revival", "The Beatles Revival", false},
+	} {
+		t.Run(tc.q+"/"+tc.result+"/"+tc.hint, func(t *testing.T) {
+			a := testApp(t)
+			a.searchHints = func(context.Context, string) ([]string, error) {
+				if tc.hint == "" {
+					t.Fatal("unnecessary web search")
+				}
+				return []string{tc.hint}, nil
+			}
+			a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Query().Get("type") != "artist" {
+					t.Fatal("artist search broadened to tracks")
+				}
+				var rows []item
+				if tc.hint == "" || r.URL.Query().Get("q") == tc.hint {
+					uri := "spotify:artist:16yUpGkBRgc2eDMd3bB3Uw"
+					if tc.ok {
+						uri = matchedURI
+					}
+					rows = []item{{Name: tc.result, URI: uri}}
+				}
+				b, _ := json.Marshal(map[string]any{"artists": map[string]any{"items": rows}, "tracks": map[string]any{"items": []item{song("Битлз", "Мятный Февраль", "a"), song("Бьёт бит", "IOWA", "b")}}})
+				return response(200, string(b)), nil
+			})
+			out, err := a.resolve(t.Context(), tc.q, "artist")
+			if !tc.ok {
+				if err != errTrackUnclear || out != nil {
+					t.Fatalf("should ask, got %v, %v", out, err)
+				}
+				return
+			}
+			body, ok := out.(map[string]any)
+			if err != nil || !ok || body["context_uri"] != matchedURI || body["expected_artist"] != tc.result {
+				t.Fatal(out, err)
+			}
+		})
+	}
+}
+
+func TestArtistSearchCannotReplayRejectedArtist(t *testing.T) {
+	a := testApp(t)
+	a.queryMemory = musicQueryMemory{Query: "митлз", At: time.Now(), Choice: catalogChoice{Kind: "artist", Item: item{Name: "MitiS", URI: "spotify:artist:16yUpGkBRgc2eDMd3bB3Uw"}}}
+	a.httpClient.Transport = roundTrip(func(*http.Request) (*http.Response, error) { return response(200, `{"artists":{"items":[]}}`), nil })
+	if out, err := a.resolve(t.Context(), "битлз", "artist"); err != errTrackUnclear || out != nil {
+		t.Fatal("replayed stale match", out, err)
+	}
+}
+
+func TestSingleNameDiscoveryRejectsWeakArtist(t *testing.T) {
+	a := testApp(t)
+	a.searchHints = func(context.Context, string) ([]string, error) { return []string{"MitiS"}, nil }
+	a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Query().Get("q") == "MitiS" {
+			return response(200, `{"artists":{"items":[{"name":"MitiS","uri":"spotify:artist:16yUpGkBRgc2eDMd3bB3Uw"}]}}`), nil
+		}
+		return response(200, `{}`), nil
+	})
+	if out, err := a.findMusicTool(t.Context(), json.RawMessage(`{"query":"Включи Митлз."}`)); err != errTrackUnclear {
+		t.Fatal(out, err)
+	}
+}
+
+func TestArtistExactNameBeatsArticleVariant(t *testing.T) {
+	a := testApp(t)
+	a.httpClient.Transport = roundTrip(func(*http.Request) (*http.Response, error) {
+		return response(200, `{"artists":{"items":[{"name":"Beatles","uri":"spotify:artist:aaaaaaaaaaaaaaaaaaaaaa"},{"name":"The Beatles","uri":"spotify:artist:3WrFJ7ztbogyGnTHbHJFl2"}]}}`), nil
+	})
+	got, err := a.findCatalog(t.Context(), "The Beatles", "", true)
+	if err != nil || got.Item.Name != "The Beatles" {
+		t.Fatal(got, err)
+	}
+	if _, err = a.findCatalog(t.Context(), "Битлз", "", true); err != errTrackUnclear {
+		t.Fatal("ambiguous spelling accepted", err)
+	}
+}
+
 func TestGroundedTrackMatching(t *testing.T) {
 	cases := []struct {
 		source     string
@@ -164,9 +294,7 @@ func TestSpotifySearchAcceptsSpokenSpellingWithoutWeb(t *testing.T) {
 	}
 	calls := 0
 	first := song("Flower In A Hurricane (feat. collaborators)", "Justice", "a")
-	first.Artists = append(first.Artists, struct {
-		Name string `json:"name"`
-	}{"Grand Theft Auto VI"})
+	first.Artists = append(first.Artists, credit{Name: "Grand Theft Auto VI"})
 	edition := song("Flower In A Hurricane (feat. other collaborators)", "Justice", "b")
 	cover := song("Flower In A Hurricane", "Another Artist", "c")
 	a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -246,7 +374,7 @@ func TestDamagedArtistDoesNotRejectIntactSongTitle(t *testing.T) {
 	}
 }
 
-func TestWebResolvedPairIsNotComparedWithDamagedSpeech(t *testing.T) {
+func TestWebHintsRecoverDamagedSpeechButCannotOverrideNamedArtist(t *testing.T) {
 	for _, source := range []string{"Включи выловской дробовик.", "Включи песню искажённое название группы невнятное имя"} {
 		t.Run(source, func(t *testing.T) {
 			a := testApp(t)
@@ -265,6 +393,12 @@ func TestWebResolvedPairIsNotComparedWithDamagedSpeech(t *testing.T) {
 				return response(200, string(b)), nil
 			})
 			out, err := a.resolveTrack(context.Background(), "Invented historical artist", source)
+			if strings.Contains(source, " группы ") {
+				if err != errTrackUnclear || out != nil || hints != 1 {
+					t.Fatal("web replaced the requested group", out, err, hints)
+				}
+				return
+			}
 			b, _ := json.Marshal(out)
 			if err != nil || hints != 1 || !strings.Contains(string(b), want.URI) {
 				t.Fatal(string(b), err, hints)
@@ -381,5 +515,18 @@ func TestWebFailureKeepsSpotifyCandidateButCancellationNeverPlays(t *testing.T) 
 		if err != nil || !strings.Contains(string(b), want.URI) {
 			t.Fatal("web failure rejected fallback", err, string(b))
 		}
+	}
+}
+func TestExplicitArtistSearchCannotReturnTrack(t *testing.T) {
+	a := testApp(t)
+	a.searchHints = func(context.Context, string) ([]string, error) { return []string{"Wild Bass"}, nil }
+	a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Query().Get("type") != "artist" {
+			t.Error("not artist-only", r.URL.Query())
+		}
+		return response(200, `{"artists":{"items":[]},"tracks":{"items":[{"name":"Wild Bass","uri":"spotify:track:aaaaaaaaaaaaaaaaaaaaaa"}]}}`), nil
+	})
+	if c, err := a.findCatalog(t.Context(), "Wild Bass", "Исполнитель Вайлду Бейс.", false); err != errTrackUnclear || c.Kind != "" {
+		t.Fatal(c, err)
 	}
 }
