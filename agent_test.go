@@ -569,3 +569,39 @@ func TestAgentPlaylistSurvivesLibraryLike(t *testing.T) {
 		t.Fatal("playlist ID survived account invalidation")
 	}
 }
+func TestSpokenSavedRecording(t *testing.T) {
+	a, _ := recallApp(t)
+	songs := []savedSong{likedTest("Грезы", "IC3PEAK", "a"), likedTest("Грезы", "Another Band", "b"), likedTest("Smoke 'Em Out", "Example", "c"), likedTest("Smoke & Retribution", "Flume", "d")}
+	a.library = indexLibrary(songs)
+	for _, tt := range []struct{ q, want string }{
+		{`{"query":"Ispic Грёзы","scope":"liked"}`, "IC3PEAK"},
+		{`{"query":"Грёзы","artist":"Ispic","scope":"liked"}`, "IC3PEAK"},
+		{`{"query":"Грезы Айспи","scope":"liked"}`, "IC3PEAK"},
+		{`{"query":"Айспид Грёзы","scope":"liked"}`, "IC3PEAK"},
+		{`{"query":"Smoke him out","scope":"liked"}`, "Example"},
+		{`{"query":"Смоук эм аут","scope":"liked"}`, "Example"},
+		{`{"query":"Smoke him out 2","scope":"liked"}`, ""},
+		{`{"query":"Грезы","artist":"Ispica Records","scope":"liked"}`, ""},
+	} {
+		got := askAgent(t, a, tt.q)
+		if tt.want == "" && len(got) != 0 || tt.want != "" && (len(got) != 1 || got[0].Artist != tt.want) {
+			t.Errorf("%s: %v", tt.q, got)
+		}
+	}
+	a.library = indexLibrary(append(songs, likedTest("Грезы", "Ispic", "e")))
+	if got := askAgent(t, a, `{"query":"Ispic Грезы","scope":"liked"}`); len(got) != 1 || got[0].Artist != "Ispic" {
+		t.Fatal(got)
+	}
+}
+
+func TestAgentNormalizedTitleBeforeSpokenSplit(t *testing.T) {
+	a, _ := recallApp(t)
+	a.library = indexLibrary([]savedSong{
+		likedTest("Night 2", "Friday", "a"),
+		likedTest("Friday Night2", "Example", "b"),
+	})
+	got := askAgent(t, a, `{"query":"Friday Night 2","scope":"liked"}`)
+	if len(got) != 1 || got[0].Name != "Friday Night2" || got[0].Artist != "Example" {
+		t.Fatal(got)
+	}
+}

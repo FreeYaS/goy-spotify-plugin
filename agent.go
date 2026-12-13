@@ -284,7 +284,20 @@ func (a *app) agentTracks(q agentQuery, l *songLibrary) ([]catalogChoice, error)
 				}
 			}
 		}
-		find(q.Query)
+		var title, by string
+		if q.Artist != "" || len(l.titles[l.titleKey(l.key(q.Query))]) == 0 {
+			title, by = l.spokenRecording(q.Query, q.Artist)
+		}
+		if title != "" && q.Artist == "" {
+			q.Artist = by
+			find(title)
+		} else {
+			find(q.Query)
+			if len(out) == 0 && !missingDuration && title != "" {
+				q.Artist = by
+				find(title)
+			}
+		}
 		if len(out) == 0 && !missingDuration && q.Artist == "" {
 			if by, title := l.splitArtist(libraryKey(q.Query)); by != "" {
 				q.Artist = by
@@ -445,4 +458,72 @@ func (a *app) selectedChoice(id string) (catalogChoice, error) {
 		return catalogChoice{}, errors.New("запись больше не в избранном")
 	}
 	return c, nil
+}
+
+// Only relax an artist spelling against credits of a complete saved title.
+// A phonetic fragment alone is not enough to pick an artist or start playback.
+func (l *songLibrary) spokenRecording(query, artist string) (string, string) {
+	key := libraryKey(query)
+	var title, by string
+	conflict := false
+	check := func(name, heard string) {
+		if len(l.titles[name]) == 0 {
+			name = strings.ReplaceAll(name, "ё", "е")
+		}
+		if len(l.titles[name]) == 0 || len(numericParts(heard)) != 0 {
+			return
+		}
+		sound := normalizeName(heard)
+		if len(sound) < 5 || len(sound) > 64 {
+			return
+		}
+		for _, idx := range l.titles[name] {
+			for _, ar := range l.songs[idx].Artists {
+				original := libraryKey(ar.Name)
+				if l.artists[original].ambiguous || (l.artists[heard].count > 0 && heard != original) {
+					continue
+				}
+				match := matchesCredit(heard, []credit{ar})
+				for _, alias := range artistPronunciations(original) {
+					if len(alias) > 64 {
+						continue
+					}
+					if sound == alias || oneEdit([]rune(sound), alias) || len(consonants(sound)) >= 3 && consonants(sound) == consonants(alias) && similarity(sound, alias) >= .5 {
+						match = true
+					}
+				}
+				if match {
+					if title != "" && (title != name || by != original) {
+						conflict = true
+					}
+					title, by = name, original
+				}
+			}
+		}
+	}
+	if artist != "" {
+		check(key, libraryKey(artist))
+	} else {
+		for i, r := range key {
+			if r == ' ' {
+				check(key[:i], key[i+1:])
+				check(key[i+1:], key[:i])
+			}
+		}
+	}
+	if conflict {
+		return "", ""
+	}
+	if title != "" {
+		return title, by
+	}
+	// The sound index is empty on collisions. Preserve all numbers and
+	// require a close spelling as well as identical full consonants.
+	if artist == "" && len(l.titles[key]) == 0 {
+		sound := normalizeName(key)
+		if alt := l.sounds[consonants(sound)]; alt != "" && len(l.titles[alt]) > 0 && slices.Equal(numericParts(key), numericParts(alt)) && similarity(sound, normalizeName(alt)) >= .7 {
+			return alt, ""
+		}
+	}
+	return "", ""
 }
