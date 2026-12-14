@@ -605,3 +605,217 @@ func TestAgentNormalizedTitleBeforeSpokenSplit(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestAgentLiteralArtistBeforeSpokenTitle(t *testing.T) {
+	a := testApp(t)
+	a.library = indexLibrary([]savedSong{
+		likedTest("Starlight", "Muse", "a"),
+		likedTest("Muse Sterlighte", "Example", "b"),
+	})
+	for _, query := range []string{"Muse Starlight", "Starlight Muse"} {
+		got := askAgent(t, a, `{"query":"`+query+`","scope":"liked","limit":1}`)
+		if len(got) != 1 || got[0].Name != "Starlight" || got[0].Artist != "Muse" {
+			t.Errorf("%q: expected Starlight by Muse, got %v", query, got)
+		}
+	}
+	a.library = indexLibrary(append(a.library.songs, likedTest("Muse Starl ight", "Example", "c")))
+	if got := askAgent(t, a, `{"query":"Muse Starlight","scope":"liked","limit":1}`); len(got) != 1 || got[0].Name != "Muse Starl ight" {
+		t.Errorf("expected the whole title despite misplaced spaces, got %v", got)
+	}
+}
+
+func TestAgentVerifiedArtistSplit(t *testing.T) {
+	short := likedTest("Starlight", "Muse", "a")
+	long := likedTest("Muse", "Starlight", "b")
+	other := likedTest("Other Song", "Starlight", "c")
+	other.Artists = long.Artists
+	longWithArticle := likedTest("Muse", "The Starlight", "b")
+	longWithArticle.Artists[0].URI = long.Artists[0].URI
+	withArticle := likedTest("Starlight", "The Muse", "a")
+	alias := likedTest("Falling Down", "Muse", "b")
+	alias.Artists[0].URI = withArticle.Artists[0].URI
+	exact := likedTest("Starlight", "Muse", "c")
+	exact.Artists = alias.Artists
+	spaced := likedTest("Night 2", "Red Fox", "a")
+	joined := likedTest("Night2", "Red Fox", "b")
+	joined.Artists = spaced.Artists
+	for _, tc := range []struct {
+		name, by, title string
+		rows            []savedSong
+		want            savedSong
+	}{
+		{"short artist", "Muse", "Starlight", []savedSong{
+			short, other, likedTest("Muse Sterlighte", "Example", "d"), likedTest("Muse", "Other", "e"),
+		}, short},
+		{"numeric artist and joined title number", "U2", "Starlight98", []savedSong{
+			likedTest("Starlight 98", "U2", "a"), likedTest("Other Song", "Starlight98", "b"),
+			likedTest("U2 Sterlighte98", "Example", "c"), likedTest("Sterlighte98 U2", "Example", "d"),
+		}, likedTest("Starlight 98", "U2", "a")},
+		{"digit artist and spaced title number", "2", "Starlight 98", []savedSong{
+			likedTest("Starlight98", "2", "a"), likedTest("Other Song", "Starlight 98", "b"),
+			likedTest("2 Sterlighte 98", "Example", "c"), likedTest("Sterlighte 98 2", "Example", "d"),
+		}, likedTest("Starlight98", "2", "a")},
+		{"longer artist only matches by sound", "U2", "Muse", []savedSong{
+			likedTest("Muse", "U2", "a"), likedTest("U2", "Мусе", "b"), likedTest("Other Song", "Muse", "c"),
+		}, likedTest("Muse", "U2", "a")},
+		{"literal credit beats a transliterated credit", "Muse", "Starlight", []savedSong{
+			likedTest("Starlight", "Мусе", "b"), short,
+		}, short},
+		{"longer verified artist after title credit miss", "Red Fox", "Night2", []savedSong{
+			spaced, likedTest("Night2", "Other", "b"), likedTest("Fox Night2", "Red", "c"),
+		}, spaced},
+		{"literal title beats alternate number spacing", "Red Fox", "Night2", []savedSong{spaced, joined}, joined},
+		{"same artist with optional article", "Muse", "Starlight", []savedSong{
+			withArticle, alias, likedTest("Muse Sterlighte", "Example", "c"),
+		}, withArticle},
+		{"exact credit beats article variant", "Muse", "Starlight", []savedSong{withArticle, exact}, exact},
+		{"exact credit beats longer article variant", "Muse", "Starlight", []savedSong{short, longWithArticle, other}, short},
+		{"longer verified artist", "Muse", "Starlight", []savedSong{short, long, other}, long},
+		{"ambiguous longer artist", "Muse", "Starlight", []savedSong{
+			short, long, likedTest("Another Song", "Starlight", "c"),
+		}, short},
+		{"ambiguous short artist", "Muse", "Starlight", []savedSong{
+			short, other, likedTest("Another Song", "Muse", "d"),
+		}, savedSong{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := testApp(t)
+			a.library = indexLibrary(tc.rows)
+			for _, query := range []string{tc.by + " " + tc.title, tc.title + " " + tc.by} {
+				got := askAgent(t, a, `{"query":"`+query+`","scope":"liked","limit":1}`)
+				if tc.want.URI == "" {
+					if len(got) != 0 {
+						t.Errorf("%q: expected no match for ambiguous artist, got %v", query, got)
+					}
+				} else if len(got) != 1 || got[0].Name != tc.want.Name || got[0].Artist != tc.want.Artists[0].Name {
+					t.Errorf("%q: expected %s by %s, got %v", query, tc.want.Name, tc.want.Artists[0].Name, got)
+				}
+			}
+		})
+	}
+}
+
+func TestAgentArticleVariantRequiresMatchingArtistIdentity(t *testing.T) {
+	withArticle := likedTest("Starlight", "The Muse", "a")
+	alias := likedTest("Falling Down", "Muse", "b")
+	alias.Artists[0].URI = withArticle.Artists[0].URI
+	for _, tc := range []struct {
+		name string
+		rows []savedSong
+	}{
+		{"different artist", []savedSong{likedTest("Falling Down", "Muse", "b")}},
+		{"ambiguous article variant", []savedSong{alias, likedTest("Other Song", "The Muse", "c")}},
+		{"ambiguous artist", []savedSong{alias, likedTest("Other Song", "Muse", "c")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := testApp(t)
+			a.library = indexLibrary(append([]savedSong{withArticle, likedTest("Muse Sterlighte", "Example", "d")}, tc.rows...))
+			got := askAgent(t, a, `{"query":"Muse Starlight","scope":"liked","limit":1}`)
+			if len(got) != 1 || got[0].Name != "Muse Sterlighte" {
+				t.Errorf("expected the whole-query match, got %v", got)
+			}
+		})
+	}
+}
+
+func TestAgentTransliteratesAfterFilteredTitleMiss(t *testing.T) {
+	a := testApp(t)
+	a.library = indexLibrary([]savedSong{
+		likedTest("Инвизибл 2", "Other", "a"),
+		likedTest("Invisible 2", "Example", "b"),
+	})
+	for _, tc := range []struct{ artist, title string }{
+		{"Other", "Инвизибл 2"},
+		{"Example", "Invisible 2"},
+	} {
+		got := askAgent(t, a, `{"query":"Инвизибл2","artist":"`+tc.artist+`","scope":"liked"}`)
+		if len(got) != 1 || got[0].Name != tc.title || got[0].Artist != tc.artist {
+			t.Errorf("expected %s by %s, got %v", tc.title, tc.artist, got)
+		}
+	}
+}
+
+func TestAgentTransliteratedTitlePreservesNumberGroups(t *testing.T) {
+	a := testApp(t)
+	a.library = indexLibrary([]savedSong{
+		likedTest("Инвизибл 12", "Other", "a"),
+		likedTest("Invisible 1 2", "Example", "b"),
+	})
+	got := askAgent(t, a, `{"query":"Инвизибл12","artist":"Example","scope":"liked","limit":1}`)
+	if len(got) != 0 {
+		t.Errorf("expected no match for different number groups, got %v", got)
+	}
+}
+
+func TestAgentShortestLikedFindsExactTitleDespiteTransliterationNumberMismatch(t *testing.T) {
+	a := testApp(t)
+	exact := likedTest("Инви зибл12", "Example", "a")
+	live := likedTest("Инвизибл12 Live", "Example", "b")
+	transliterated := likedTest("Invisible 1 2", "Example", "c")
+	exact.Duration = 240000
+	live.Duration = 180000
+	transliterated.Duration = 200000
+	live.Artists = exact.Artists
+	transliterated.Artists = exact.Artists
+	a.library = indexLibrary([]savedSong{exact, live, transliterated})
+
+	got := askAgent(t, a, `{"query":"Инвизибл12","artist":"Example","scope":"liked","sort":"shortest","limit":1}`)
+	if len(got) != 1 || got[0].Name != exact.Name {
+		t.Fatalf("expected exact title %q, got %v", exact.Name, got)
+	}
+}
+
+func TestAgentAutoExactCatalogBeforeSpokenTitle(t *testing.T) {
+	for _, tc := range []struct{ query, saved string }{
+		{"Smoke Him Out", "Smoke 'Em Out"},
+		{"Инвизибл", "Invisible"},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			a := testApp(t)
+			a.library = indexLibrary([]savedSong{likedTest(tc.saved, "Example", "a")})
+			requests := 0
+			a.httpClient.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+				requests++
+				if req.URL.Path != "/v1/search" || req.URL.Query().Get("q") != tc.query {
+					t.Fatal(req.URL)
+				}
+				data, _ := json.Marshal(map[string]any{"tracks": map[string]any{"items": []savedSong{likedTest(tc.query, "Other", "b")}}})
+				return response(200, string(data)), nil
+			})
+			if got := askAgent(t, a, `{"query":"`+tc.query+`","scope":"liked"}`); len(got) != 1 || got[0].Name != tc.saved || requests != 0 {
+				t.Fatalf("expected the liked phonetic match, got %v, requests=%d", got, requests)
+			}
+			if got := askAgent(t, a, `{"query":"`+tc.query+`","scope":"auto","limit":1}`); len(got) != 1 || got[0].Name != tc.query || got[0].Liked || requests != 1 {
+				t.Fatalf("expected exact catalog hit, got %v, requests=%d", got, requests)
+			}
+		})
+	}
+}
+
+func TestAgentSpokenTitleAfterUnlike(t *testing.T) {
+	a := testApp(t)
+	a.library = indexLibrary([]savedSong{
+		likedTest("Smoke 'Em Out", "Example", "a"),
+		likedTest("Smoke Am Out", "Other", "b"),
+	})
+	const query = `{"query":"Smoke Him Out","scope":"liked"}`
+	if got := askAgent(t, a, query); len(got) != 0 {
+		t.Fatalf("title collision returned %v", got)
+	}
+	a.libraryLike(song("Smoke Am Out", "Other", "b"), false)
+	if got := askAgent(t, a, query); len(got) != 1 || got[0].Name != "Smoke 'Em Out" {
+		t.Errorf("expected the remaining title after unlike, got %v", got)
+	}
+	artistCollision := song("Other Song", "Smoke Om Out", "c")
+	a.libraryLike(artistCollision, true)
+	titleCollision := song("Smoke Am Out", "Other", "b")
+	a.libraryLike(titleCollision, true)
+	a.libraryLike(titleCollision, false)
+	if got := askAgent(t, a, query); len(got) != 0 {
+		t.Fatalf("remaining artist collision returned %v", got)
+	}
+	a.libraryLike(artistCollision, false)
+	if got := askAgent(t, a, query); len(got) != 1 || got[0].Name != "Smoke 'Em Out" {
+		t.Errorf("expected the remaining title after removing its colliding artist, got %v", got)
+	}
+}

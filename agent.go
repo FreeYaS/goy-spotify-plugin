@@ -267,39 +267,81 @@ func (a *app) agentTracks(q agentQuery, l *songLibrary) ([]catalogChoice, error)
 		out[pos] = c
 	}
 	if q.Query != "" {
-		find := func(title string) {
-			for _, i := range l.titles[l.titleKey(l.key(title))] {
-				add(i, 1)
-			}
-			if len(out) != 0 || missingDuration {
-				return
-			}
+		found := func() bool { return len(out) != 0 || missingDuration }
+		scan := func(key string, exactOnly bool) {
 			fallback = true
-			search := searchTitle(libraryKey(title))
+			search := searchTitle(key)
 			for key, ids := range l.titles {
-				if score := search.score(key); score > 0 {
+				if exactOnly && len(key)-strings.Count(key, " ") != len(search.joined) {
+					continue
+				}
+				if score := search.score(key); score > 0 && (!exactOnly || score == 1) {
 					for _, i := range ids {
 						add(i, score)
 					}
 				}
 			}
+			fallback = false
 		}
-		var title, by string
-		if q.Artist != "" || len(l.titles[l.titleKey(l.key(q.Query))]) == 0 {
-			title, by = l.spokenRecording(q.Query, q.Artist)
-		}
-		if title != "" && q.Artist == "" {
-			q.Artist = by
-			find(title)
-		} else {
-			find(q.Query)
-			if len(out) == 0 && !missingDuration && title != "" {
-				q.Artist = by
-				find(title)
+		const spokenScore = .9
+		addTitle := func(key string, score float64) {
+			for _, i := range l.titles[key] {
+				add(i, score)
 			}
 		}
-		if len(out) == 0 && !missingDuration && q.Artist == "" {
-			if by, title := l.splitArtist(libraryKey(q.Query)); by != "" {
+		find := func(title string) {
+			key := libraryKey(title)
+			addTitle(l.titleKey(key), 1)
+			if !found() {
+				if alt := l.key(title); alt != key {
+					if alt = l.titleKey(alt); len(l.titles[alt]) > 0 {
+						scan(key, true)
+						if !found() && slices.Equal(numericParts(key), numericParts(alt)) {
+							addTitle(alt, spokenScore)
+						}
+					}
+				}
+			}
+			if !found() {
+				scan(key, false)
+			}
+		}
+		key := libraryKey(q.Query)
+		var title, by, creditURI string
+		literalSplit := false
+		if q.Artist != "" || len(l.titles[l.titleKey(key)]) == 0 {
+			if q.Artist == "" {
+				title, by, creditURI = l.literalRecording(key)
+				literalSplit = title != ""
+			}
+			if !literalSplit {
+				title, by = l.spokenRecording(key, q.Artist)
+			}
+		}
+		if title != "" && q.Artist == "" {
+			// A whole title with misplaced spaces still wins over a split or a sound match.
+			scan(key, true)
+			if !found() {
+				q.Artist = by
+				score := 1.0
+				if by == "" {
+					score = spokenScore
+				}
+				for _, i := range l.titles[title] {
+					if !literalSplit || hasLiteralCredit(by, creditURI, l.songs[i].Artists) {
+						add(i, score)
+					}
+				}
+			}
+		} else {
+			find(q.Query)
+			if !found() && title != "" {
+				q.Artist = by
+				addTitle(title, 1)
+			}
+		}
+		if !found() && q.Artist == "" {
+			if by, title := l.splitArtist(key); by != "" {
 				q.Artist = by
 				find(title)
 			}
@@ -460,10 +502,75 @@ func (a *app) selectedChoice(id string) (catalogChoice, error) {
 	return c, nil
 }
 
-// Only relax an artist spelling against credits of a complete saved title.
-// A phonetic fragment alone is not enough to pick an artist or start playback.
-func (l *songLibrary) spokenRecording(query, artist string) (string, string) {
-	key := libraryKey(query)
+func hasLiteralCredit(key, uri string, artists []credit) bool {
+	return slices.ContainsFunc(artists, func(ar credit) bool {
+		return (uri == "" || ar.URI == uri) && libraryKey(ar.Name) == key
+	})
+}
+
+// Prefer exact credits, then the longest artist among verified splits.
+func (l *songLibrary) literalRecording(key string) (title, by, creditURI string) {
+	artistLen := 0
+	check := func(name, artist string) {
+		ar := l.artists[artist]
+		exact := by != "" && creditURI == ""
+		if ar.count == 0 || ar.ambiguous || exact && len(artist) <= artistLen {
+			return
+		}
+		allowArticle := !exact && len(artist) > artistLen
+		matched, uri := l.literalRecordingCredit(name, artist, ar, allowArticle)
+		if matched == "" {
+			if name = l.alternateNumberTitle(name); name != "" {
+				matched, uri = l.literalRecordingCredit(name, artist, ar, allowArticle)
+			}
+		}
+		if matched != "" {
+			title, by, creditURI = name, matched, uri
+			artistLen = len(artist)
+		}
+	}
+	for i, r := range key {
+		if r == ' ' {
+			check(key[i+1:], key[:i])
+			check(key[:i], key[i+1:])
+		}
+	}
+	return title, by, creditURI
+}
+
+func (l *songLibrary) literalRecordingCredit(title, artist string, ar knownArtist, allowArticle bool) (string, string) {
+	ids := l.titles[title]
+	for _, i := range ids {
+		if hasLiteralCredit(artist, "", l.songs[i].Artists) {
+			return artist, ""
+		}
+	}
+	if !allowArticle || len(ids) == 0 || ar.URI == "" {
+		return "", ""
+	}
+	// An article variant must be an unambiguous credit for the same artist.
+	var alias knownArtist
+	if short, ok := strings.CutPrefix(artist, "the "); ok {
+		if !strings.HasPrefix(short, "the ") {
+			alias = l.artists[short]
+		}
+	} else {
+		alias = l.artists["the "+artist]
+	}
+	if alias.ambiguous || alias.URI != ar.URI {
+		return "", ""
+	}
+	aliasKey := libraryKey(alias.Name)
+	for _, i := range ids {
+		if hasLiteralCredit(aliasKey, ar.URI, l.songs[i].Artists) {
+			return aliasKey, ar.URI
+		}
+	}
+	return "", ""
+}
+
+// Verify the credits of a complete saved title before trying a phonetic title.
+func (l *songLibrary) spokenRecording(key, artist string) (string, string) {
 	var title, by string
 	conflict := false
 	check := func(name, heard string) {

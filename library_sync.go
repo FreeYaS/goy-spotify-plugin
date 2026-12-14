@@ -248,6 +248,7 @@ func (a *app) libraryLike(t item, liked bool) {
 		}
 		if len(ids) == 0 {
 			delete(l.titles, key)
+			l.removeSound(key)
 		} else {
 			l.titles[key] = ids
 		}

@@ -83,12 +83,20 @@ func (l *songLibrary) addArtist(ar credit) {
 	a.count++
 	l.artists[name] = a
 }
-func (l *songLibrary) addSound(k string) {
+func soundKey(k string) string {
 	if !latinArtistName(k) {
-		return
+		return ""
 	}
 	sound := consonants(normalizeName(k))
 	if len(sound) < 4 {
+		return ""
+	}
+	return sound
+}
+
+func (l *songLibrary) addSound(k string) {
+	sound := soundKey(k)
+	if sound == "" {
 		return
 	}
 	if prior, ok := l.sounds[sound]; ok && prior != k {
@@ -98,31 +106,85 @@ func (l *songLibrary) addSound(k string) {
 	}
 }
 
+func (l *songLibrary) removeSound(k string) {
+	if len(l.titles[k]) > 0 || l.artists[k].count > 0 {
+		return
+	}
+	sound := soundKey(k)
+	prior, ok := l.sounds[sound]
+	if !ok {
+		return
+	}
+	if prior == k {
+		delete(l.sounds, sound)
+		return
+	}
+	if prior != "" {
+		return
+	}
+	// Recheck only the collision this removal may have resolved. A title
+	// and an artist with the same spelling share one entry in sounds.
+	var remaining string
+	conflicts := func(name string) bool {
+		if name == remaining || soundKey(name) != sound {
+			return false
+		}
+		if remaining != "" {
+			return true
+		}
+		remaining = name
+		return false
+	}
+	for name := range l.titles {
+		if conflicts(name) {
+			return
+		}
+	}
+	for name := range l.artists {
+		if conflicts(name) {
+			return
+		}
+	}
+	if remaining == "" {
+		delete(l.sounds, sound)
+	} else {
+		l.sounds[sound] = remaining
+	}
+}
+
 // Speech recognition can split off a trailing number. Try one alternate
 // title key only; keep word boundaries, the digits and exact titles intact.
 func (l *songLibrary) titleKey(k string) string {
 	if len(l.titles[k]) != 0 {
 		return k
 	}
+	if alt := l.alternateNumberTitle(k); alt != "" {
+		return alt
+	}
+	return k
+}
+
+func (l *songLibrary) alternateNumberTitle(k string) string {
 	i := len(k)
 	for i > 0 && k[i-1] >= '0' && k[i-1] <= '9' {
 		i--
 	}
 	if i == 0 || i == len(k) {
-		return k
+		return ""
 	}
 	prefix := strings.TrimSuffix(k[:i], " ")
 	if strings.TrimRightFunc(prefix, unicode.IsLetter) == prefix {
-		return k
+		return ""
 	}
-	alt := prefix + k[i:]
+	sep := ""
 	if len(prefix) == i {
-		alt = prefix + " " + k[i:]
+		sep = " "
 	}
+	alt := prefix + sep + k[i:]
 	if len(l.titles[alt]) > 0 {
 		return alt
 	}
-	return k
+	return ""
 }
 
 func (l *songLibrary) key(title string) string {
@@ -182,6 +244,7 @@ func artistAliases(name string) []string {
 
 func (l *songLibrary) removeArtist(name string) {
 	delete(l.artists, name)
+	l.removeSound(name)
 	for _, key := range artistAliases(name) {
 		names := slices.DeleteFunc(l.spoken[key], func(k string) bool { return k == name })
 		if len(names) == 0 {
