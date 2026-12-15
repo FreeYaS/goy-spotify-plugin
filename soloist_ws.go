@@ -31,6 +31,7 @@ type soloistEvents struct {
 	cold           bool
 	active         bool
 	playing        atomic.Bool
+	startSeq       uint64
 	ownerOK        atomic.Bool
 	deviceID       string
 	optionsChanged chan struct{}
@@ -132,6 +133,8 @@ func (s *soloistEvents) snapshot() (bool, bool, playback) {
 	json.Unmarshal(s.state["options"], &options)
 	p.Shuffle = options.Shuffle
 	p.Device.ID = s.deviceID
+	p.startSeq = s.startSeq
+	json.Unmarshal(s.state["context"], &p.Context)
 	// Connect also sends the account’s playback state while another device plays.
 	p.Playing = s.loggedIn && s.active && s.ownerOK.Load() && s.playbackStatusLocked() == "playing"
 	var entity struct {
@@ -200,6 +203,30 @@ func (s *soloistEvents) snapshot() (bool, bool, playback) {
 	}
 	return s.loggedIn, s.active, p
 }
+
+func (s *soloistEvents) applyPlaybackLocked(kind string, ev map[string]json.RawMessage) (refresh bool) {
+	switch kind {
+	case "playback_state":
+		delete(s.state, "context")
+		delete(s.state, "item")
+		for k, v := range ev {
+			s.state[k] = v
+		}
+		json.Unmarshal(ev["is_active"], &s.active)
+		return false
+	case "device_changed":
+		json.Unmarshal(ev["is_active"], &s.active)
+	case "context_changed":
+		// Only a full state pairs the new context with the correct track.
+		delete(s.state, "context")
+		return true
+	case "track_changed":
+		delete(s.state, "context")
+		s.state["item"] = ev["item"]
+	}
+	return ev["available_actions"] == nil
+}
+
 func (a *app) soloistEventLoop(ctx context.Context, s *soloistEvents) {
 	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 4 * time.Second}
 	defer client.CloseIdleConnections()
@@ -245,15 +272,8 @@ func (a *app) soloistEventLoop(ctx context.Context, s *soloistEvents) {
 					s.loginReadyLocked()
 				}
 				json.Unmarshal(ev["is_active"], &s.active)
-			case "playback_state":
-				for k, v := range ev {
-					s.state[k] = v
-				}
-				json.Unmarshal(ev["is_active"], &s.active)
-			case "device_changed":
-				json.Unmarshal(ev["is_active"], &s.active)
-			case "track_changed":
-				s.state["item"] = ev["item"]
+			case "playback_state", "device_changed", "context_changed", "track_changed":
+				dirty = s.applyPlaybackLocked(kind, ev) || dirty
 			case "playback_changed":
 				s.state["status"] = ev["status"]
 			case "options_changed":
@@ -284,13 +304,14 @@ func (a *app) soloistEventLoop(ctx context.Context, s *soloistEvents) {
 				close(s.optionsChanged)
 				s.optionsChanged = nil
 			}
-			s.playing.Store(s.loggedIn && s.active && s.playbackStatusLocked() == "playing")
+			playing := s.loggedIn && s.active && s.playbackStatusLocked() == "playing"
+			if !s.playing.Swap(playing) && playing {
+				s.startSeq++
+			}
 			s.mu.Unlock()
 			// One query in flight, plus at most one refresh for changes
 			// that arrived while its reply was in transit.
 			switch kind {
-			case "track_changed", "context_changed", "device_changed":
-				dirty = ev["available_actions"] == nil
 			case "playback_state":
 				requested = time.Time{}
 			case "auth_state":

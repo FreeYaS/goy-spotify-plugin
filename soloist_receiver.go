@@ -541,7 +541,7 @@ func (a *app) waitPlaybackLogin(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (a *app) soloistCommand(ctx context.Context, c nativeCommand) error {
+func (a *app) soloistCommand(ctx context.Context, c nativeCommand, before *playback) error {
 	playback := c.Action == "play" || c.Action == "resume"
 	if playback {
 		if err := a.waitPlaybackLogin(ctx); err != nil {
@@ -595,6 +595,10 @@ func (a *app) soloistCommand(ctx context.Context, c nativeCommand) error {
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// Activation can start cached account playback before the load.
+		if before != nil {
+			_, _, *before = s.snapshot()
 		}
 		err := a.loadSoloistQueue(ctx, id, body)
 		if err == nil || ctx.Err() != nil {
@@ -663,18 +667,22 @@ func (a *app) idempotentSoloistRequest(ctx context.Context, path string, body an
 
 // A command ACK may precede the track_changed event. Do not clear Pending with
 // the previous song: the voice model must see metadata for the requested music.
-func (a *app) awaitSoloistPlayback(ctx context.Context, command nativeCommand, previous string) error {
+func (a *app) awaitSoloistPlayback(ctx context.Context, command nativeCommand, before playback) error {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	var checked time.Time
 	for {
 		logged, active, current := a.soloist.events.snapshot()
-		if logged && active && requestedPlayback(command, previous, current) {
+		// A queue load can be acknowledged while the previous song still plays.
+		// Restoring an invalidated context does not prove a playlist switch.
+		switched := before.Context.URI != "" && current.Context.URI != "" && current.Context.URI != before.Context.URI
+		stale := command.ContextURI != "" && command.ExpectedArtist == "" && before.Playing &&
+			(before.Item.URI == "" || current.Item.URI == before.Item.URI) && current.startSeq == before.startSeq
+		if logged && active && (!stale || switched) && requestedPlayback(command, before.Item.URI, current) {
 			return a.syncPlayback(ctx)
 		}
-		// Reopening the same playlist may keep its first track. Validate that
-		// context through the account instead of requiring a different URI.
-		if logged && active && current.Playing && command.ContextURI != "" && command.ExpectedArtist == "" && time.Since(checked) >= time.Second {
+		// Older receivers may not expose context locally.
+		if logged && active && !stale && current.Playing && current.Item.URI != "" && command.ContextURI != "" && command.ExpectedArtist == "" && time.Since(checked) >= time.Second {
 			checked = time.Now()
 			var cloud playback
 			if err := a.request(ctx, "GET", "/me/player", nil, &cloud); err == nil && cloud.Device.ID == current.Device.ID && cloud.Context.URI == command.ContextURI {
@@ -702,7 +710,15 @@ func requestedPlayback(command nativeCommand, previous string, current playback)
 		return false
 	}
 	if command.ContextURI != "" {
-		return current.Item.URI != previous
+		if (previous != "" && current.Item.URI != previous) || current.Context.URI == command.ContextURI {
+			return true
+		}
+		// Soloist exposes the owner's collection as a Liked Songs playlist,
+		// not the spotify:user:<owner>:collection URI used to load it.
+		return strings.HasPrefix(command.ContextURI, "spotify:user:") &&
+			strings.HasSuffix(command.ContextURI, ":collection") &&
+			strings.HasPrefix(current.Context.URI, "spotify:playlist:") &&
+			strings.EqualFold(current.Context.Decorations.Identity.Name, "Liked Songs")
 	}
 	return true // resume, already grounded by the ownership gate
 }

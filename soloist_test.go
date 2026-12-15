@@ -131,7 +131,7 @@ func TestSoloistLocalControlsAndAtomicQueueRequireOwner(t *testing.T) {
 	a := testApp(t)
 	a.soloist = &soloistReceiver{events: soloistEvents{conn: conn, state: map[string]json.RawMessage{}}}
 	a.soloist.events.active = false
-	if a.soloistCommand(ctx, nativeCommand{Action: "pause"}) == nil {
+	if a.soloistCommand(ctx, nativeCommand{Action: "pause"}, nil) == nil {
 		t.Fatal("unverified owner controlled")
 	}
 	s := &a.soloist.events
@@ -171,7 +171,7 @@ func TestSoloistLocalControlsAndAtomicQueueRequireOwner(t *testing.T) {
 			s.mu.Unlock()
 		}
 	}()
-	if e = a.soloistCommand(ctx, nativeCommand{Action: "play", URIs: []string{"spotify:track:6dOtVTDdiauQNBQEDOtlAB", "spotify:track:6dOtVTDdiauQNBQEDOtlAC"}}); e != nil {
+	if e = a.soloistCommand(ctx, nativeCommand{Action: "play", URIs: []string{"spotify:track:6dOtVTDdiauQNBQEDOtlAB", "spotify:track:6dOtVTDdiauQNBQEDOtlAC"}}, nil); e != nil {
 		t.Fatal(e)
 	}
 	if loads != 1 {
@@ -189,7 +189,7 @@ func TestSoloistLocalControlsAndAtomicQueueRequireOwner(t *testing.T) {
 	// opting out keeps the finite Web API URI list. Multi-track loads above
 	// continue to use one API request instead of adding manual queue entries.
 	seed := "spotify:track:6dOtVTDdiauQNBQEDOtlAB"
-	if e = a.soloistCommand(ctx, nativeCommand{Action: "play", URIs: []string{seed}}); e != nil {
+	if e = a.soloistCommand(ctx, nativeCommand{Action: "play", URIs: []string{seed}}, nil); e != nil {
 		t.Fatal(e)
 	}
 	if <-commands != "play" || <-playURIs != seed || loads != 1 {
@@ -197,14 +197,14 @@ func TestSoloistLocalControlsAndAtomicQueueRequireOwner(t *testing.T) {
 	}
 	a.autoplay = false
 	expectedURIs = 1
-	if e = a.soloistCommand(ctx, nativeCommand{Action: "play", URIs: []string{seed}}); e != nil {
+	if e = a.soloistCommand(ctx, nativeCommand{Action: "play", URIs: []string{seed}}, nil); e != nil {
 		t.Fatal(e)
 	}
 	if loads != 2 {
 		t.Fatal("autoplay opt-out did not load finite context")
 	}
 	a.autoplay = true
-	if e = a.soloistCommand(ctx, nativeCommand{Action: "pause"}); e != nil {
+	if e = a.soloistCommand(ctx, nativeCommand{Action: "pause"}, nil); e != nil {
 		t.Fatal(e)
 	}
 	if <-commands != "pause" {
@@ -253,7 +253,7 @@ func TestSoloistLocalControlsAndAtomicQueueRequireOwner(t *testing.T) {
 		t.Fatal("unexpected restoration request")
 		return nil, nil
 	})
-	if e = a.soloistCommand(ctx, nativeCommand{Action: "resume"}); e != nil {
+	if e = a.soloistCommand(ctx, nativeCommand{Action: "resume"}, nil); e != nil {
 		t.Fatal(e)
 	}
 	if reads != 3 || transfers != 0 || !s.ownerOK.Load() {
@@ -396,6 +396,184 @@ func TestIdempotentQueueRetriesOnlyServerFailures(t *testing.T) {
 	defer stop()
 	if a.loadSoloistQueue(short, "native-device", nil) == nil || calls != 1 {
 		t.Fatal("cancelled load retried")
+	}
+}
+
+func TestSoloistReopenCollection(t *testing.T) {
+	const favorites = "spotify:user:owner:collection"
+	s := &soloistEvents{loggedIn: true, active: true, state: map[string]json.RawMessage{
+		"status": json.RawMessage(`"playing"`),
+		"item":   json.RawMessage(`{"uri":"spotify:track:same"}`),
+	}}
+	s.ownerOK.Store(true)
+	for _, tc := range []struct {
+		wantURI, actualURI, name string
+		ok                       bool
+	}{
+		{favorites, "spotify:playlist:internal", "Liked Songs", true},
+		{favorites, favorites, "", true},
+		{favorites, "spotify:playlist:other", "Other", false},
+		{favorites, "spotify:album:other", "Liked Songs", false},
+		{favorites, "spotify:user:other:collection", "Liked Songs", false},
+		{"spotify:playlist:a", "spotify:playlist:a", "List", true},
+		{"spotify:playlist:a", "spotify:playlist:b", "Liked Songs", false},
+	} {
+		s.state["context"] = json.RawMessage(fmt.Sprintf(`{"uri":%q,"decorations":{"identity":{"name":%q}}}`, tc.actualURI, tc.name))
+		_, _, current := s.snapshot()
+		cmd := nativeCommand{Action: "play", ContextURI: tc.wantURI}
+		if requestedPlayback(cmd, current.Item.URI, current) != tc.ok {
+			t.Errorf("unexpected confirmation for %+v", tc)
+		}
+	}
+}
+
+func TestSoloistIncompleteBaselineRejectsRestoration(t *testing.T) {
+	a := testApp(t)
+	a.useSoloist = true
+	a.soloist = &soloistReceiver{}
+	s := &a.soloist.events
+	s.loggedIn, s.active = true, true
+	s.ownerOK.Store(true)
+	s.state = map[string]json.RawMessage{}
+	full := map[string]json.RawMessage{
+		"status":  json.RawMessage(`"playing"`),
+		"item":    json.RawMessage(`{"uri":"spotify:track:old"}`),
+		"context": json.RawMessage(`{"uri":"spotify:playlist:old"}`),
+	}
+	s.applyPlaybackLocked("playback_state", full)
+	s.applyPlaybackLocked("playback_state", map[string]json.RawMessage{"status": full["status"]})
+	_, _, before := s.snapshot()
+	s.applyPlaybackLocked("playback_state", full)
+	_, _, current := s.snapshot()
+	a.last.Track.URI, a.last.Track.Liked = current.Item.URI, new(bool)
+	_, updates := serveStopTestPlayer(t, t.Context(), a)
+	for _, uri := range []string{"spotify:playlist:new", "spotify:playlist:old"} {
+		t.Run(uri, func(t *testing.T) {
+			cmd := nativeCommand{Action: "play", ContextURI: uri}
+			priorUpdates := len(updates)
+			if uri != current.Context.URI && requestedPlayback(cmd, "", current) {
+				t.Error("unknown previous item counted as a track change")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+			defer cancel()
+			if err := a.awaitSoloistPlayback(ctx, cmd, before); err == nil || len(updates) != priorUpdates {
+				t.Fatal("restored item confirmed playlist load")
+			}
+		})
+	}
+}
+
+func TestSoloistPlaylistStartsFromIdleOrPaused(t *testing.T) {
+	a := testApp(t)
+	a.useSoloist = true
+	a.soloist = &soloistReceiver{}
+	s := &a.soloist.events
+	s.loggedIn, s.active, s.deviceID = true, true, "native"
+	s.ownerOK.Store(true)
+	s.state = map[string]json.RawMessage{
+		"status":  json.RawMessage(`"playing"`),
+		"item":    json.RawMessage(`{"uri":"spotify:track:same"}`),
+		"context": json.RawMessage(`{"uri":"spotify:playlist:same"}`),
+	}
+	_, _, paused := s.snapshot()
+	paused.Playing = false
+	a.last.Track.URI, a.last.Track.Liked = paused.Item.URI, new(bool)
+	serveStopTestPlayer(t, t.Context(), a)
+	cmd := nativeCommand{Action: "play", ContextURI: paused.Context.URI}
+	for _, before := range []playback{{}, paused} {
+		if err := a.awaitSoloistPlayback(t.Context(), cmd, before); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Older receivers can confirm the context through the account player.
+	delete(s.state, "context")
+	a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/v1/me/player" {
+			t.Fatal(r.URL.Path)
+		}
+		return response(200, `{"device":{"id":"native"},"context":{"uri":"spotify:playlist:same"}}`), nil
+	})
+	if err := a.awaitSoloistPlayback(t.Context(), cmd, playback{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSoloistReopenRequiresFreshPlayback(t *testing.T) {
+	a := testApp(t)
+	a.useSoloist = true
+	a.soloist = &soloistReceiver{}
+	s := &a.soloist.events
+	s.loggedIn, s.active = true, true
+	s.ownerOK.Store(true)
+	s.state = map[string]json.RawMessage{
+		"status":  json.RawMessage(`"playing"`),
+		"item":    json.RawMessage(`{"uri":"spotify:track:same"}`),
+		"context": json.RawMessage(`{"uri":"spotify:playlist:same"}`),
+	}
+	_, _, before := s.snapshot()
+	liked := true
+	a.last.Track.URI, a.last.Track.Liked = before.Item.URI, &liked
+	_, updates := serveStopTestPlayer(t, t.Context(), a)
+	cmd := nativeCommand{Action: "play", ContextURI: "spotify:playlist:same"}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	if err := a.awaitSoloistPlayback(ctx, cmd, before); err == nil || len(updates) != 0 {
+		t.Fatal("pre-command playback confirmed a new request")
+	}
+	// A get_state requested before the command can restore the old playlist.
+	if !s.applyPlaybackLocked("track_changed", map[string]json.RawMessage{"item": s.state["item"]}) {
+		t.Fatal("expected a state refresh")
+	}
+	_, _, invalidated := s.snapshot()
+	if invalidated.Context.URI != "" || !invalidated.Playing || invalidated.Item.URI != before.Item.URI {
+		t.Fatal("expected continuous playback with unknown context")
+	}
+	s.applyPlaybackLocked("playback_state", map[string]json.RawMessage{
+		"context": json.RawMessage(`{"uri":"spotify:playlist:same"}`),
+		"item":    s.state["item"], "status": json.RawMessage(`"playing"`), "is_active": json.RawMessage(`true`),
+	})
+	late, stopLate := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer stopLate()
+	if err := a.awaitSoloistPlayback(late, cmd, invalidated); err == nil || len(updates) != 0 {
+		t.Fatal("late get_state confirmed a same-playlist reopen")
+	}
+	s.startSeq++
+	if err := a.awaitSoloistPlayback(t.Context(), cmd, before); err != nil {
+		t.Fatal(err)
+	}
+	if update := <-updates; update.State != goyplugin.MediaPlaying || update.Track.URI != before.Item.URI {
+		t.Fatal("new playback of the same track not published")
+	}
+
+	_, _, before = s.snapshot()
+	cmd.ContextURI = "spotify:playlist:other"
+	item := s.state["item"]
+	next := json.RawMessage(`{"uri":"spotify:playlist:other"}`)
+	refresh := s.applyPlaybackLocked("context_changed", map[string]json.RawMessage{
+		"context": next, "available_actions": json.RawMessage(`[]`),
+	})
+	if !refresh || s.state["context"] != nil {
+		t.Fatal("context change must invalidate the cached context and request get_state")
+	}
+	intermediate, cancelIntermediate := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancelIntermediate()
+	if err := a.awaitSoloistPlayback(intermediate, cmd, before); err == nil || len(updates) != 0 {
+		t.Fatal("context_changed published the previous track before playback_state")
+	}
+	s.applyPlaybackLocked("playback_state", map[string]json.RawMessage{"context": next})
+	if _, _, partial := s.snapshot(); requestedPlayback(cmd, before.Item.URI, partial) {
+		t.Fatal("incomplete playback_state confirmed the previous track")
+	}
+	s.applyPlaybackLocked("playback_state", map[string]json.RawMessage{
+		"context": next, "item": item, "status": json.RawMessage(`"playing"`),
+	})
+	fresh, stop := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer stop()
+	if err := a.awaitSoloistPlayback(fresh, cmd, before); err != nil {
+		t.Fatal("changed playlist with continuous playback", err)
+	}
+	if len(updates) != 1 {
+		t.Fatal("playlist switch not published")
 	}
 }
 
@@ -573,6 +751,76 @@ func (w soloistPipeUpgrade) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return w.conn, bufio.NewReadWriter(bufio.NewReader(w.conn), bufio.NewWriter(w.conn)), nil
 }
 
+func connectSoloistPipe(t *testing.T, ctx context.Context, s *soloistEvents) *websocket.Conn {
+	t.Helper()
+	client, server := net.Pipe()
+	t.Cleanup(func() { client.Close(); server.Close() })
+
+	var receiver *websocket.Conn
+	dialer := &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+		upgrade := soloistPipeUpgrade{httptest.NewRecorder(), server}
+		var err error
+		receiver, err = websocket.Accept(upgrade, req, nil)
+		res := upgrade.Result()
+		res.Body = client
+		return res, err
+	})}
+	conn, _, err := websocket.Dial(ctx, "ws://soloist.test", &websocket.DialOptions{HTTPClient: dialer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.conn = conn
+
+	return receiver
+}
+
+func TestSoloistActivationCannotConfirmQueueLoad(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	a := testApp(t)
+	a.useSoloist = true
+	a.soloist = &soloistReceiver{}
+	s := &a.soloist.events
+	s.loggedIn, s.deviceID = true, "native"
+	s.ownerOK.Store(true)
+	const playlist = "spotify:playlist:1234567890123456789012"
+	s.state = map[string]json.RawMessage{
+		"status":  json.RawMessage(`"playing"`),
+		"item":    json.RawMessage(`{"uri":"spotify:track:cached"}`),
+		"context": json.RawMessage(`{"uri":"` + playlist + `"}`),
+	}
+	receiver := connectSoloistPipe(t, ctx, s)
+	_, updates := serveStopTestPlayer(t, ctx, a)
+	loaded := false
+	a.httpClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Method == "PUT" && r.URL.Path == "/v1/me/player/play" {
+			loaded = true
+			return response(204, ""), nil
+		}
+		return response(200, `[true]`), nil
+	})
+	go func() {
+		var cmd struct{ Command string }
+		if wsjson.Read(ctx, receiver, &cmd) != nil || cmd.Command != "activate" {
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.active = true
+		s.startSeq++
+		s.pending <- true
+	}()
+	short, stop := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer stop()
+	err := a.commandLocked(short, goyplugin.MediaCommand{Action: "play", Query: playlist})
+	if !loaded {
+		t.Fatal("missing queue load", err)
+	}
+	if err == nil || len(updates) != 0 {
+		t.Fatal("activation confirmed cached playlist before any load effect")
+	}
+}
+
 func TestStopPausesSoloistBeforePlaybackEvent(t *testing.T) {
 	for _, scenario := range []string{"play acknowledged", "play awaiting acknowledgement", "queue load"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -595,23 +843,7 @@ func TestStopPausesSoloistBeforePlaybackEvent(t *testing.T) {
 					return response(204, ""), nil
 				})
 			}
-			client, server := net.Pipe()
-			defer client.Close()
-			defer server.Close()
-			var receiver *websocket.Conn
-			dialer := &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
-				upgrade := soloistPipeUpgrade{httptest.NewRecorder(), server}
-				var err error
-				receiver, err = websocket.Accept(upgrade, req, nil)
-				res := upgrade.Result()
-				res.Body = client
-				return res, err
-			})}
-			conn, _, err := websocket.Dial(ctx, "ws://soloist.test", &websocket.DialOptions{HTTPClient: dialer})
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.conn = conn
+			receiver := connectSoloistPipe(t, ctx, s)
 			call, _ := serveStopTestPlayer(t, ctx, a)
 			if err := call("play", "spotify:track:1234567890123456789012"); err != nil {
 				t.Fatal(err)
@@ -761,7 +993,7 @@ func TestSavedSoloistRecoversEmptyCloudPlayer(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), timeout)
 			defer cancel()
-			err := a.soloistCommand(ctx, nativeCommand{Action: "play", ContextURI: "spotify:user:owner:collection"})
+			err := a.soloistCommand(ctx, nativeCommand{Action: "play", ContextURI: "spotify:user:owner:collection"}, nil)
 			if scenario == "idle" || scenario == "login delayed" || scenario == "warming" || scenario == "late player" || scenario == "late device" || scenario == "unlisted" {
 				wantTransfers := 1
 				if scenario == "late player" {
@@ -837,7 +1069,7 @@ func TestLoginWaitCancelledBeforePlayback(t *testing.T) {
 	defer cancel()
 	timer := time.AfterFunc(15*time.Millisecond, cancel)
 	defer timer.Stop()
-	if err := a.soloistCommand(ctx, nativeCommand{Action: "play", ContextURI: "spotify:artist:demo"}); err != context.Canceled {
+	if err := a.soloistCommand(ctx, nativeCommand{Action: "play", ContextURI: "spotify:artist:demo"}, nil); err != context.Canceled {
 		t.Fatal(err)
 	}
 	if a.soloist.events.ownerOK.Load() {

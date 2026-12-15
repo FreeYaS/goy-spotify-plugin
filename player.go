@@ -35,8 +35,14 @@ type item struct {
 	} `json:"external_urls"`
 }
 type playback struct {
-	Context struct {
-		URI string `json:"uri"`
+	startSeq uint64 // local transitions into playing, not Web API state
+	Context  struct {
+		URI         string `json:"uri"`
+		Decorations struct {
+			Identity struct {
+				Name string `json:"name"`
+			} `json:"identity"`
+		} `json:"decorations"`
 	} `json:"context"`
 	Playing  bool  `json:"is_playing"`
 	Shuffle  *bool `json:"shuffle_state"`
@@ -545,12 +551,12 @@ func (a *app) commandLocked(ctx context.Context, c goyplugin.MediaCommand) error
 		return err
 	}
 	if a.useSoloist {
-		_, _, before := a.soloist.events.snapshot()
-		if err := a.soloistCommand(ctx, command); err != nil {
+		var before playback
+		if err := a.soloistCommand(ctx, command, &before); err != nil {
 			return err
 		}
 		if command.Action == "play" || command.Action == "resume" {
-			if err := a.awaitSoloistPlayback(ctx, command, before.Item.URI); err != nil {
+			if err := a.awaitSoloistPlayback(ctx, command, before); err != nil {
 				return err
 			}
 			a.soloist.events.clearPlayPending()
