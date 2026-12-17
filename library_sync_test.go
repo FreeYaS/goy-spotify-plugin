@@ -8,6 +8,35 @@ import (
 	"time"
 )
 
+func TestLibraryBeforeSoloistReady(t *testing.T) {
+	a := testApp(t)
+	a.useSoloist = true
+	if err := os.MkdirAll(a.soloistData(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	testPlaybackBinding(t, a, "owner")
+	a.receiverRetryAt = time.Now().Add(time.Hour)
+	raw, _ := json.Marshal(libraryFile{User: "owner", Updated: time.Now(), Songs: []savedSong{likedTest("Invisible", "Duran Duran", "a")}})
+	if err := os.WriteFile(a.libraryPath(), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); a.run() }()
+	defer func() { a.cancel(); <-done }()
+	a.signal()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		a.mu.Lock()
+		ready := a.library != nil && len(a.library.songs) == 1 && a.soloist == nil
+		a.mu.Unlock()
+		if ready {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("cached library unavailable with player offline")
+}
+
 func TestLibrarySync(t *testing.T) {
 	a := testApp(t)
 	hit := likedTest("Invisible", "Duran Duran", "a")

@@ -183,14 +183,16 @@ func (a *app) run() {
 		if a.token.Refresh != "" {
 			wait = 30 * time.Second
 			err := a.pollPairing(ctx)
+			// The account's library does not depend on a working audio receiver.
+			user := a.binding().User
+			if user != "" {
+				a.pollLibrary(user)
+			}
 			if err == nil {
 				err = a.ensureReceiver(ctx)
 			}
-			if err == nil {
-				if user := a.binding().User; user != "" {
-					a.pollLibrary(user)
-					err = a.syncPlayback(ctx)
-				}
+			if err == nil && user != "" {
+				err = a.syncPlayback(ctx)
 			}
 			if err != nil {
 				if err != errDeviceConnecting || a.lastError == "" || !time.Now().Before(a.receiverRetryAt) {

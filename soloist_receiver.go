@@ -196,7 +196,7 @@ func (a *app) startSoloist(ctx context.Context, bound playbackBinding) error {
 	r.pulse.Env = append(r.pulse.Env, env...)
 	r.pulse.Stdout = io.Discard
 	r.pulse.Stderr = io.Discard
-	if err = r.pulse.Start(); err != nil {
+	if err = startRuntime(r.pulse); err != nil {
 		return fail(errors.New("Не удалось запустить частный аудиовывод Soloist."))
 	}
 	for i := 0; i < 30; i++ {
@@ -239,7 +239,7 @@ func (a *app) startSoloist(ctx context.Context, bound playbackBinding) error {
 		}
 		r.player.Env = append(r.player.Env, "LD_PRELOAD="+filepath.Join(root, "lib", "libproxychains.so.4"), "PROXYCHAINS_CONF_FILE="+path)
 	}
-	if err = r.player.Start(); err != nil {
+	if err = startRuntime(r.player); err != nil {
 		return fail(errors.New("Не удалось запустить Soloist."))
 	}
 	r.events.offlineSince = time.Now()

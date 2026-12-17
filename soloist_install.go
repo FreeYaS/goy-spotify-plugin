@@ -229,6 +229,9 @@ func unpackRuntime(input io.Reader, root string) error {
 		}
 	}
 }
+
+var startRuntime = (*exec.Cmd).Start
+
 func runtimeCommand(ctx context.Context, root, name string, args ...string) *exec.Cmd {
 	loader := filepath.Join(root, "lib", "ld-linux-aarch64.so.1")
 	argv := append([]string{"--library-path", filepath.Join(root, "lib"), filepath.Join(root, "bin", name)}, args...)
