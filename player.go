@@ -603,15 +603,8 @@ func (a *app) resolve(ctx context.Context, query, kind string) (any, error) {
 	// The model can mistake a spoken personal playlist title for Favorites.
 	// Preserve an exact saved title before choosing Spotify's liked library.
 	if kind == "favorites" && query != "" && !favoritePlaylistQuery(query) {
-		p, saved, err := a.savedPlaylist(ctx, query)
-		if err != nil {
-			return nil, err
-		}
-		if p != nil {
-			return p.play()
-		}
-		if personalPlaylistReference(query) {
-			return nil, clarifyPersonalPlaylist(saved)
+		if result, err := a.resolveSavedPlaylist(ctx, query); result != nil || err != nil {
+			return result, err
 		}
 	}
 	if kind == "favorites" || (kind == "playlist" && favoritePlaylistQuery(query)) {
@@ -712,15 +705,8 @@ func (a *app) resolve(ctx context.Context, query, kind string) (any, error) {
 	}
 	// Exact saved playlist names win over unrelated catalog search results.
 	if kind == "playlist" {
-		p, saved, err := a.savedPlaylist(ctx, query)
-		if err != nil {
-			return nil, err
-		}
-		if p != nil {
-			return p.play()
-		}
-		if personalPlaylistReference(query) {
-			return nil, clarifyPersonalPlaylist(saved)
+		if result, err := a.resolveSavedPlaylist(ctx, query); result != nil || err != nil {
+			return result, err
 		}
 	}
 	q := url.Values{"q": {query}, "type": {kind}, "limit": {"5"}}
@@ -731,9 +717,6 @@ func (a *app) resolve(ctx context.Context, query, kind string) (any, error) {
 		return nil, err
 	}
 	items := results[kind+"s"].Items
-	if kind == "artist" {
-		items = results["artists"].Items
-	}
 	var empty *playlistEntry
 	for _, i := range items {
 		if i.URI != "" {

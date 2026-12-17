@@ -31,6 +31,21 @@ func (a *app) savedPlaylist(ctx context.Context, query string) (*playlistEntry, 
 	return nil, saved, nil
 }
 
+// A nil result without an error leaves the caller's fallback in effect.
+func (a *app) resolveSavedPlaylist(ctx context.Context, query string) (any, error) {
+	p, saved, err := a.savedPlaylist(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	if p != nil {
+		return p.play()
+	}
+	if personalPlaylistReference(query) {
+		return nil, clarifyPersonalPlaylist(saved)
+	}
+	return nil, nil
+}
+
 type playlistCount struct {
 	Total *int `json:"total"`
 }

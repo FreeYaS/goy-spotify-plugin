@@ -184,7 +184,10 @@ func catalogResults(title, artist string, pool []catalogChoice, previous musicQu
 	return ranked
 }
 func rankCatalog(title, artist string, pool []catalogChoice, previous musicQueryMemory) (catalogChoice, float64, bool) {
-	ranked := rankedCatalog(title, artist, pool, previous)
+	return bestCatalog(rankedCatalog(title, artist, pool, previous))
+}
+
+func bestCatalog(ranked []catalogChoice) (catalogChoice, float64, bool) {
 	if len(ranked) == 0 {
 		return catalogChoice{}, 0, false
 	}

@@ -251,11 +251,10 @@ func (a *app) startSoloist(ctx context.Context, bound playbackBinding) error {
 	wg.Add(4)
 	go func() {
 		defer wg.Done()
-		err := r.player.Wait()
+		r.player.Wait()
 		if r.player.ProcessState != nil {
 			r.exitCode.Store(int32(r.player.ProcessState.ExitCode()))
 		}
-		_ = err
 		cancel()
 		r.fifo.Close()
 		r.stream.Close()

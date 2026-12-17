@@ -125,7 +125,6 @@ func TestRecallSkipPauseSeekAndLike(t *testing.T) {
 	}
 }
 
-// Exercise the real control framing without sending audio or playback requests.
 type recallReceiver struct {
 	nativeCommand
 	ctl *nativeControl

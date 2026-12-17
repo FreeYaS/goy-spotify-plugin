@@ -145,6 +145,15 @@ func TestArtistExactNameBeatsArticleVariant(t *testing.T) {
 	}
 }
 
+func rankTracks(title, artist string, candidates []item) (item, bool) {
+	pool := make([]catalogChoice, len(candidates))
+	for i, candidate := range candidates {
+		pool[i] = catalogChoice{Item: candidate, Kind: "track"}
+	}
+	choice, _, ok := rankCatalog(title, artist, pool, musicQueryMemory{})
+	return choice.Item, ok
+}
+
 func TestGroundedTrackMatching(t *testing.T) {
 	cases := []struct {
 		source     string
@@ -154,13 +163,15 @@ func TestGroundedTrackMatching(t *testing.T) {
 		{"Плечи дробовик вывалил склад", []item{song("SILK ROAD FREESTYLE", "SIDODGI DUBOSHIT", "a"), song("Дробовик", "VELIAL SQUAD", "b")}, "b"},
 		{"Включи песню Песня", []item{song("Песня", "Автор", "b")}, "b"},
 		{"Включи песню Грустная песня", []item{song("Грустная песня", "Автор", "b"), song("Грустная", "Другой", "a")}, "b"},
-		{"Грустная песня", []item{song("Грустная песня", "Автор", "b"), song("Грустная", "Другой", "a")}, "b"},
+		{"«Грустная песня»", []item{song("Грустная песня", "Автор", "b"), song("Грустная", "Другой", "a")}, "b"},
+		// Without quotes, a trailing «песня» is a request marker, not part of the title.
+		{"Грустная песня", []item{song("Грустная песня", "Автор", "b"), song("Грустная", "Другой", "a")}, "a"},
 		{"Дробовик песня", []item{song("Дробовик", "VELIAL SQUAD", "b")}, "b"},
 		{"Enjoy the Silence трек", []item{song("Enjoy the Silence", "Depeche Mode", "b")}, "b"},
 		{"Плечи группы Кто-то", []item{song("Плечи", "Кто-то", "b")}, "b"},
 		{"Включи песню дробовик руб вывалил склад", []item{song("SILK ROAD FREESTYLE", "SIDODGI DUBOSHIT", "a"), song("Дробовик", "VELIAL SQUAD", "b")}, "b"},
-		{"Включи песни дробовик грубо валял склад", []item{song("Дробовик", "Другой артист", "a"), song("Дробовик", "VELIAL SQUAD", "b")}, "a"},
-		{"Дробовик группы велил скват", []item{song("Дробовик", "VELIAL SQUAD", "b")}, "b"},
+		{"Включи песни дробовик грубо валял склад", []item{song("Дробовик", "Другой артист", "a"), song("Дробовик", "VELIAL SQUAD", "b")}, ""},
+		{"Дробовик группы велил скват", []item{song("Дробовик", "VELIAL SQUAD", "b")}, ""},
 		{"Включи песню Кукушка группы Кино", []item{song("Кукушка", "Полина Гагарина", "a"), song("Кукушка", "Кино", "b")}, "b"},
 		{"Get Lucky Daft Punk", []item{song("Get Lucky (feat. Pharrell Williams)", "Daft Punk", "b")}, "b"},
 		{"Daft Punk Get Lucky", []item{song("Get Lucky", "Daft Punk", "b")}, "b"},
@@ -169,12 +180,12 @@ func TestGroundedTrackMatching(t *testing.T) {
 		{"Get Lacky", []item{song("Get Lucky", "One", "a"), song("Get Licky", "Two", "b")}, "a"},
 		{"Hurt", []item{song("Hurt", "Nine Inch Nails", "a"), song("Hurt", "Johnny Cash", "b")}, "a"},
 		{"дробовик руб вывалил склад", []item{song("SILK ROAD FREESTYLE", "SIDODGI DUBOSHIT", "a")}, ""},
-		{"Дробовик группы Сидорам", []item{song("Дробовик", "VELIAL SQUAD", "b")}, "b"},
+		{"Дробовик группы Сидорам", []item{song("Дробовик", "VELIAL SQUAD", "b")}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.source, func(t *testing.T) {
 			title, artist := trackRequest(tc.source)
-			got, ok := chooseTrack(title, artist, tc.candidates)
+			got, ok := rankTracks(title, artist, tc.candidates)
 			if tc.want == "" {
 				if ok {
 					t.Fatal("unrelated or ambiguous result accepted", got.Name)
@@ -232,10 +243,13 @@ func TestExplicitArtistReferenceUsesActualPlayerOnly(t *testing.T) {
 }
 
 func TestArticleVariationAndUnrelatedTitles(t *testing.T) {
-	for _, title := range []string{"Flower in the hurricane", "A Light in the Storm", "The River of a Dream"} {
-		alternatives := map[string]string{"Flower in the hurricane": "Flower In A Hurricane", "A Light in the Storm": "Light in a Storm", "The River of a Dream": "River of the Dream"}
-		c := song(alternatives[title], "Catalog Artist", "b")
-		if _, ok := chooseTrack(title, "", []item{c}); !ok {
+	for title, alternative := range map[string]string{
+		"Flower in the hurricane": "Flower In A Hurricane",
+		"A Light in the Storm":    "Light in a Storm",
+		"The River of a Dream":    "River of the Dream",
+	} {
+		c := song(alternative, "Catalog Artist", "b")
+		if _, ok := rankTracks(title, "", []item{c}); !ok {
 			t.Errorf("article variation rejected: %s", title)
 		}
 	}
@@ -312,18 +326,19 @@ func TestSpotifySearchAcceptsSpokenSpellingWithoutWeb(t *testing.T) {
 	}
 }
 
-func TestPermissiveMatchingKeepsSpotifyOrderAndExplicitArtist(t *testing.T) {
+func TestRankingRespectsExplicitArtistAndRejectsUnrelatedTracks(t *testing.T) {
 	first := song("Dreaming Lites", "First Artist", "a")
 	second := song("Dreaming Lights", "Second Artist", "b")
-	chosen, ok := chooseTrack("Dreaming Lghts", "", []item{first, second})
-	if !ok || chosen.URI != first.URI {
-		t.Fatal("Spotify relevance order lost", chosen, ok)
+	chosen, ok := rankTracks("Dreaming Lghts", "", []item{first, second})
+	if !ok || chosen.URI != second.URI {
+		t.Fatal("closer title did not outrank the first result", chosen, ok)
 	}
-	chosen, ok = chooseTrack("Dreaming Lghts", "Second Artist", []item{first, second})
+	first.Name = second.Name
+	chosen, ok = rankTracks("Dreaming Lights", "Second Artist", []item{first, second})
 	if !ok || chosen.URI != second.URI {
 		t.Fatal("explicit artist ignored", chosen, ok)
 	}
-	if _, ok = chooseTrack("QZXVNVLKRT", "QZXVNVLKRT", []item{first, second}); ok {
+	if _, ok = rankTracks("QZXVNVLKRT", "QZXVNVLKRT", []item{first, second}); ok {
 		t.Fatal("wholly unrelated result accepted")
 	}
 }

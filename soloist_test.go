@@ -620,7 +620,8 @@ func TestSoloistRetryAfterExit(t *testing.T) {
 		t.Fatal("second retry", delay)
 	}
 }
-func TestStalledSoloistRestartsWithoutDroppingBinding(t *testing.T) {
+func boundSoloistApp(t *testing.T) *app {
+	t.Helper()
 	a := testApp(t)
 	a.useSoloist = true
 	if err := os.MkdirAll(a.soloistData(), 0700); err != nil {
@@ -630,6 +631,11 @@ func TestStalledSoloistRestartsWithoutDroppingBinding(t *testing.T) {
 	if err := os.WriteFile(a.bindingPath(), marker, 0600); err != nil {
 		t.Fatal(err)
 	}
+	return a
+}
+
+func TestStalledSoloistRestartsWithoutDroppingBinding(t *testing.T) {
+	a := boundSoloistApp(t)
 	done := make(chan struct{})
 	r := &soloistReceiver{cancel: func() { close(done) }, done: done}
 	a.soloist = r
@@ -902,15 +908,7 @@ func TestSavedSoloistRecoversEmptyCloudPlayer(t *testing.T) {
 	for _, scenario := range []string{"idle", "login delayed", "warming", "phone", "wrong account", "lost session", "no confirmation", "late player", "late device", "unlisted", "unlisted then phone"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
-			a := testApp(t)
-			a.useSoloist = true
-			if err := os.MkdirAll(a.soloistData(), 0700); err != nil {
-				t.Fatal(err)
-			}
-			marker, _ := json.Marshal(playbackBinding{User: "owner", Device: a.deviceName(), DeviceID: "native"})
-			if err := os.WriteFile(a.bindingPath(), marker, 0600); err != nil {
-				t.Fatal(err)
-			}
+			a := boundSoloistApp(t)
 			info := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				json.NewEncoder(w).Encode(map[string]string{"deviceID": "native", "remoteName": a.deviceName()})
 			}))
@@ -1029,15 +1027,7 @@ func TestSoloistSnapshotOnlyPlaysLocally(t *testing.T) {
 }
 
 func TestColdSoloistRetryBudget(t *testing.T) {
-	a := testApp(t)
-	a.useSoloist = true
-	if err := os.MkdirAll(a.soloistData(), 0700); err != nil {
-		t.Fatal(err)
-	}
-	marker, _ := json.Marshal(playbackBinding{User: "owner", Device: a.deviceName(), DeviceID: "native"})
-	if err := os.WriteFile(a.bindingPath(), marker, 0600); err != nil {
-		t.Fatal(err)
-	}
+	a := boundSoloistApp(t)
 	done := make(chan struct{})
 	r := &soloistReceiver{cancel: func() { close(done) }, done: done}
 	a.soloist = r
@@ -1055,15 +1045,7 @@ func TestColdSoloistRetryBudget(t *testing.T) {
 }
 
 func TestLoginWaitCancelledBeforePlayback(t *testing.T) {
-	a := testApp(t)
-	a.useSoloist = true
-	if err := os.MkdirAll(a.soloistData(), 0700); err != nil {
-		t.Fatal(err)
-	}
-	marker, _ := json.Marshal(playbackBinding{User: "owner", Device: a.deviceName(), DeviceID: "native"})
-	if err := os.WriteFile(a.bindingPath(), marker, 0600); err != nil {
-		t.Fatal(err)
-	}
+	a := boundSoloistApp(t)
 	a.soloist = &soloistReceiver{done: make(chan struct{})}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

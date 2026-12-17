@@ -265,11 +265,6 @@ func (a *app) findCatalog(ctx context.Context, proposal, source string, artistOn
 		}
 		return finish(pool[0], margin)
 	}
-	if chosen, margin, ok := rankCatalog(title, artist, pool, previous); ok && previous.Query == "" {
-		if chosen.Kind == "track" && completeTrackMatch(title, artist, chosen.Item) || chosen.Kind == "artist" && chosen.Score >= .85 {
-			return finish(chosen, margin)
-		}
-	}
 	// A short clarification can reuse the previous real catalog entity without
 	// carrying artists across independent requests. It is a bonus, not a filter.
 	if previous.Query != "" {
@@ -278,36 +273,44 @@ func (a *app) findCatalog(ctx context.Context, proposal, source string, artistOn
 			pool = append(pool, previous.Choice)
 		}
 	}
+	ranked := rankedCatalog(title, artist, pool, previous)
+	directMatch := func() (catalogChoice, float64, bool) {
+		if previous.Query != "" || len(ranked) == 0 {
+			return catalogChoice{}, 0, false
+		}
+		best := ranked[0]
+		if best.Kind == "track" && completeTrackMatch(title, artist, best.Item) || best.Kind == "artist" && best.Score >= .85 {
+			return bestCatalog(ranked)
+		}
+		return catalogChoice{}, 0, false
+	}
+	if chosen, margin, ok := directMatch(); ok {
+		return finish(chosen, margin)
+	}
 	words := strings.Fields(title)
 	focus := ""
-	if artist != "" {
+	switch {
+	case artist != "":
 		focus = title
-	} else if len(words) >= 3 {
+	case len(words) >= 3:
 		focus = words[len(words)-1]
-	} else if containsCyrillic(full) {
-		if _, _, ok := rankCatalog(title, artist, pool, previous); !ok {
-			focus = romanizeQuery(full)
-		}
+	case len(ranked) == 0 && containsCyrillic(full):
+		focus = romanizeQuery(full)
 	}
 	if focus != "" && focus != full {
 		if err := search(focus, "spotify", false); err != nil {
 			return catalogChoice{}, err
 		}
-	}
-	if chosen, margin, ok := rankCatalog(title, artist, pool, previous); ok && previous.Query == "" {
-		if chosen.Kind == "track" && completeTrackMatch(title, artist, chosen.Item) || chosen.Kind == "artist" && chosen.Score >= .85 {
+		ranked = rankedCatalog(title, artist, pool, previous)
+		if chosen, margin, ok := directMatch(); ok {
 			return finish(chosen, margin)
 		}
 	}
-	// Keep the shortlist relevant but diverse; include more than the first hit.
-	ranked := rankedCatalog(title, artist, pool, previous)
-	for i, c := range ranked {
-		if i >= 6 {
-			break
-		}
-		evidence = append(evidence, trackDescription(c.Item))
-	}
+	queriesBeforeHints := count
 	if a.searchHints != nil {
+		for _, c := range ranked[:min(6, len(ranked))] {
+			evidence = append(evidence, trackDescription(c.Item))
+		}
 		hintCtx := context.WithValue(ctx, catalogEvidenceKey{}, evidence)
 		if previous.Query != "" {
 			hintCtx = context.WithValue(hintCtx, musicClarificationKey{}, previous.Query+" → "+trackDescription(previous.Choice.Item))
@@ -337,7 +340,10 @@ func (a *app) findCatalog(ctx context.Context, proposal, source string, artistOn
 	if ctx.Err() != nil {
 		return catalogChoice{}, ctx.Err()
 	}
-	if chosen, margin, ok := rankCatalog(title, artist, pool, previous); ok {
+	if count != queriesBeforeHints {
+		ranked = rankedCatalog(title, artist, pool, previous)
+	}
+	if chosen, margin, ok := bestCatalog(ranked); ok {
 		return finish(chosen, margin)
 	}
 	// The cheap final native variant remains available if web had no answer.
@@ -498,38 +504,6 @@ func trackRequest(raw string) (string, string) {
 	return strings.Join(words, " "), ""
 }
 
-// Spotify owns the ranking. This is only a discovery check for an unresolved
-// utterance, not a title/artist confidence gate. An intact song title can be
-// anywhere in speech even when the adjacent artist name is badly recognized.
-func chooseTrack(title, artist string, candidates []item) (item, bool) {
-	if artist != "" {
-		for _, c := range candidates {
-			for _, ar := range c.Artists {
-				if normalizeName(ar.Name) == normalizeName(artist) && relatedTitle(title, c.Name) && strings.HasPrefix(c.URI, "spotify:track:") {
-					return c, true
-				}
-			}
-		}
-	}
-	for _, c := range candidates {
-		if strings.HasPrefix(c.URI, "spotify:track:") && relatedTitle(title, c.Name) {
-			return c, true
-		}
-	}
-	return item{}, false
-}
-
-func firstCatalogItem(candidates []item, kind string) (item, bool) {
-	for _, c := range candidates {
-		if strings.HasPrefix(c.URI, "spotify:"+kind+":") {
-			if _, err := playURI(c.URI); err == nil {
-				return c, true
-			}
-		}
-	}
-	return item{}, false
-}
-
 func relatedTitle(query, candidate string) bool {
 	candidate = baseTitle(candidate)
 	words := strings.Fields(withoutTypeWords(query))
@@ -538,7 +512,7 @@ func relatedTitle(query, candidate string) bool {
 		return true
 	}
 	// Compare title-sized phrases, without requiring the remaining words to
-	// resemble a catalog artist. No artist/song aliases or per-name rules.
+	// resemble a catalog artist.
 	if size > 0 && size <= len(words) {
 		for i := 0; i+size <= len(words); i++ {
 			if titleScore(strings.Join(words[i:i+size], " "), candidate) >= .70 {
@@ -805,7 +779,7 @@ func withoutTypeWords(title string) string {
 }
 
 // Articles often change in speech recognition. Keep all other title words,
-// including meaningful "in", "on", etc. This is not a song dictionary.
+// including meaningful "in", "on", etc.
 func titleKey(s string) string {
 	words := strings.Fields(strings.ToLower(s))
 	if len(words) >= 3 {

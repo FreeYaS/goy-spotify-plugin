@@ -67,4 +67,4 @@ cp "$PATCH" "$OUT/librespot-goy.patch"
 cp "$ROOT/plugin.json" "$ROOT/publisher.json" "$ROOT/LICENSE" "$OUT/"
 printf '%s\n' "$PIN" > "$OUT/LIBRESPOT_COMMIT"
 # Do not install on a speaker or publish the OAuth callback as a build side effect.
-printf 'Plugin package: %s\nHosted callback: %s\n' "$OUT" "$ROOT/callback.html"
+printf 'Plugin package: %s\nHosted callback: %s\n' "$OUT" "$ROOT/internal/tunnel/callback.html"

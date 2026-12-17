@@ -42,9 +42,7 @@ func TestCredentialRejectionStopsReconnectLoop(t *testing.T) {
 func TestReceiverPCMThroughSDKAndCleanup(t *testing.T) {
 	a := testApp(t)
 	testPlaybackBinding(t, a, "test-user")
-	// A deterministic decoder substitute verifies transport/lifecycle, not Spotify audio.
-	// librespot's --autoplay is a value option, not a flag. Model that CLI
-	// contract so a missing value cannot silently pass this lifecycle test.
+	// --autoplay takes a value; the decoder stub must reject a bare flag.
 	script := `#!/usr/bin/env python3
 import os,sys,json
 args=sys.argv[1:]
